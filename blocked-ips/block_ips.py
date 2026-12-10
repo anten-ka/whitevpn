@@ -128,14 +128,18 @@ def load_whitelist_networks():
     return whitelist_nets
 
 
-def is_ip_whitelisted(ip_str, whitelist_nets):
+def is_ip_whitelisted(ip_or_net, whitelist_nets):
     """Блокируемая сеть исключается, только если она целиком внутри whitelist-сети.
 
     Пересечения «большая блокируемая сеть накрывает маленькую whitelist-сеть»
     решаются отдельным ipset whitevpn_allow с правилом ACCEPT (см. apply_firewall.sh).
     """
     try:
-        check_net = ipaddress.ip_network(ip_str, strict=False)
+        check_net = (
+            ip_or_net
+            if isinstance(ip_or_net, (ipaddress.IPv4Network, ipaddress.IPv6Network))
+            else ipaddress.ip_network(ip_or_net, strict=False)
+        )
         for wl_net in whitelist_nets:
             if check_net.version == wl_net.version and check_net.subnet_of(wl_net):
                 return True
@@ -196,16 +200,27 @@ def block_ips(ip_list, whitelist_nets):
         log_to_file("Список IP пуст — ipset не обновлён")
         return False
 
-    # Фильтрация: убираем подсети, целиком входящие в белый список
+    # Валидация каждого IPv4/CIDR из внешнего источника + фильтрация белым списком
     whitelist_v4 = [n for n in whitelist_nets if n.version == 4]
     filtered_ips = []
     whitelisted_count = 0
+    invalid_count = 0
     for ip in new_ips:
-        if is_ip_whitelisted(ip, whitelist_v4):
+        try:
+            net = ipaddress.ip_network(ip, strict=False)
+        except ValueError:
+            invalid_count += 1
+            continue
+        if net.version != 4 or net.prefixlen < 8:
+            invalid_count += 1
+            continue
+        if is_ip_whitelisted(net, whitelist_v4):
             whitelisted_count += 1
         else:
-            filtered_ips.append(ip)
+            filtered_ips.append(str(net))
 
+    if invalid_count:
+        log_to_file(f"Отброшено невалидных/слишком широких (< /8) записей: {invalid_count}")
     log_to_file(f"Исключено из блокировки (whitelist): {whitelisted_count} IP/подсетей")
     log_to_file(f"Осталось для блокировки: {len(filtered_ips)} (было {len(new_ips)})")
 
@@ -289,10 +304,14 @@ def fetch_and_block_ips():
     return elapsed_time
 
 
-LOCK_FILE = "/tmp/whitevpn-blockips.lock"
+LOCK_FILE = "/run/whitevpn-blockips.lock"
+LOCK_FILE_FALLBACK = "/var/log/whitevpn-blockips.lock"
 
 if __name__ == "__main__":
-    _lock = open(LOCK_FILE, "w")
+    try:
+        _lock = open(LOCK_FILE, "w")
+    except OSError:
+        _lock = open(LOCK_FILE_FALLBACK, "w")
     try:
         fcntl.flock(_lock, fcntl.LOCK_EX)  # сериализуем: таймер vs бот vs manage
     except Exception:

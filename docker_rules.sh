@@ -58,20 +58,22 @@ check_docker() {
 }
 
 get_network_subnet() {
-  docker network inspect --format '{{range .IPAM.Config}}{{.Subnet}}{{end}}' "$1" 2>/dev/null
+  docker network inspect --format '{{range .IPAM.Config}}{{println .Subnet}}{{end}}' "$1" 2>/dev/null \
+    | grep -v ':' | grep -v '^$' | head -1
 }
 
 get_network_gateway() {
-  docker network inspect --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' "$1" 2>/dev/null
+  docker network inspect --format '{{range .IPAM.Config}}{{println .Gateway}}{{end}}' "$1" 2>/dev/null \
+    | grep -v ':' | grep -v '^$' | head -1
 }
 
 get_docker_gateway() {
   local gateway
-  gateway=$(docker network inspect bridge --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null)
+  gateway=$(docker network inspect bridge --format '{{range .IPAM.Config}}{{println .Gateway}}{{end}}' 2>/dev/null | grep -v ':' | grep -v '^$' | head -1)
   if [ -z "$gateway" ]; then
     local first_net
     first_net=$(docker network ls --format '{{.Name}}' | grep -v "^none$\|^host$" | head -1)
-    [ -n "$first_net" ] && gateway=$(docker network inspect "$first_net" --format '{{range .IPAM.Config}}{{.Gateway}}{{end}}' 2>/dev/null)
+    [ -n "$first_net" ] && gateway=$(docker network inspect "$first_net" --format '{{range .IPAM.Config}}{{println .Gateway}}{{end}}' 2>/dev/null | grep -v ':' | grep -v '^$' | head -1)
   fi
   echo "$gateway"
 }
@@ -473,8 +475,9 @@ PYEOF
 
   sleep 3
 
-  # После рестарта Docker цепочки пересозданы — применяем правила заново
+  # После рестарта Docker цепочки и compose-подсети могли пересоздаться — применяем заново
   apply_docker_rules
+  configure_unbound_docker
 
   for name in "${vpn_names[@]}"; do
     if docker ps --format '{{.Names}}' | grep -qx "$name"; then

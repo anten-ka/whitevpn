@@ -11,7 +11,8 @@ INSTALL_DIR="/opt/block-traffic"
 CONFIG_DIR="/etc/block-ips"
 BOT_CONFIG="${CONFIG_DIR}/bot_config.json"
 LOG="/var/log/whitevpn-install.log"
-GITHUB_RAW="https://raw.githubusercontent.com/anten-ka/whitevpn/test"
+WHITEVPN_BRANCH="${WHITEVPN_BRANCH:-main}"
+GITHUB_RAW="https://raw.githubusercontent.com/anten-ka/whitevpn/${WHITEVPN_BRANCH}"
 
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
 BLUE='\033[0;34m'; CYAN='\033[0;36m'; NC='\033[0m'
@@ -124,6 +125,9 @@ except: pass
         warn "Установка отменена."
         exit 0
     fi
+
+    # Снять правила предыдущей версии до удаления скриптов
+    [[ -x "$INSTALL_DIR/apply_firewall.sh" ]] && bash "$INSTALL_DIR/apply_firewall.sh" down >> "$LOG" 2>&1 || true
 
     # Остановить старые сервисы
     for svc in block-ips-bot whitevpn-bot whitevpn-update; do
@@ -318,6 +322,7 @@ touch /etc/unbound/blocked-domains.conf
 touch /etc/unbound/whitelist-zones.conf
 chown -R unbound:unbound /etc/unbound 2>/dev/null || true
 
+[ -L /etc/resolv.conf ] && rm -f /etc/resolv.conf
 echo "nameserver 127.0.0.1" > /etc/resolv.conf
 
 systemctl restart unbound

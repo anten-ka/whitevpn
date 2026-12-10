@@ -19,6 +19,11 @@ from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 
 VERSION = "0.10"
+DOMAIN_RE = re.compile(r'[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)+')
+
+
+def is_valid_domain(d):
+    return bool(DOMAIN_RE.fullmatch(d)) and not d.replace(".", "").isdigit()
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -273,11 +278,12 @@ def get_custom_entries():
 
 def is_valid_entry(e):
     try:
-        ipaddress.ip_network(e, strict=False)
-        return True
+        net = ipaddress.ip_network(e, strict=False)
+        return net.prefixlen > 0
     except ValueError:
         pass
-    return bool(re.match(r'^[a-zA-Z0-9]([a-zA-Z0-9\-]*\.)*[a-zA-Z0-9\-]+\.[a-zA-Z]{2,}$', e))
+    d = e.strip().lower().rstrip(".")
+    return is_valid_domain(d)
 
 
 def add_custom_entries(new_entries):
@@ -363,13 +369,15 @@ def update_whitelist_from_sources():
                     if dom.startswith(prefix):
                         dom = dom[len(prefix):]
                         break
-                dom = dom.strip().lower()
-                if dom and "." in dom:
+                dom = dom.strip().lower().rstrip(".")
+                if is_valid_domain(dom):
                     domains.add(dom)
             # Merge extra hardcoded domains
             extras = YOUTUBE_EXTRA_DOMAINS if cat == "youtube" else TELEGRAM_EXTRA_DOMAINS
             for d in extras:
-                domains.add(d.lower())
+                d_norm = d.strip().lower().rstrip(".")
+                if is_valid_domain(d_norm):
+                    domains.add(d_norm)
             # Write file — СОХРАНЯЯ IP/подсети из старого файла
             fp = os.path.join(WHITELIST_DIR, f"{cat}.txt")
             ip_lines = []
@@ -521,7 +529,7 @@ async def build_status_text():
         f"  🖥 3x-ui: {xui_s}\n"
     )
     if containers:
-        c_names = ", ".join(containers)
+        c_names = ", ".join(f"`{c}`" for c in containers)
         text += f"  🐳 Docker: {dock_s} ({len(containers)} шт: {c_names})\n"
     else:
         text += "  🐳 Docker: нет контейнеров\n"
@@ -1239,7 +1247,7 @@ async def cb_wl_add(cb: CallbackQuery, state: FSMContext):
     await cb.message.edit_text(
         "📝 *Добавление в белый список*\n\n"
         "Отправьте домены/IP, каждый с новой строки.\n"
-        "Пример:\n`example.com\n1.2.3.4\n10.0.0.0/24`\n\n"
+        "Пример:\n`example.com\n1.2.3.4\n198.51.100.0/24`\n\n"
         "⚠️ Ответственность на вас.\n"
         "/cancel для отмены",
         parse_mode="Markdown"
@@ -1434,7 +1442,7 @@ def docker_menu_kb():
 async def docker_status_text(prefix=""):
     containers, prot = await asyncio.to_thread(get_docker_info)
     icon = "🟢" if prot else "🔴"
-    c_text = ", ".join(containers) if containers else "нет"
+    c_text = ", ".join(f"`{c}`" for c in containers) if containers else "нет"
     header = f"{prefix}\n\n" if prefix else ""
     return f"{header}🐳 *Docker*\n\nЗащита: {icon}\nКонтейнеры: {c_text}"
 
@@ -1522,7 +1530,7 @@ async def cb_docker_status(cb: CallbackQuery):
         return
     containers, prot = await asyncio.to_thread(get_docker_info)
     icon = "🟢 Активна" if prot else "🔴 Неактивна"
-    c_text = "\n".join(f"  • {c}" for c in containers) if containers else "  нет"
+    c_text = "\n".join(f"  • `{c}`" for c in containers) if containers else "  нет"
     text = f"🐳 *Docker статус:*\n\nЗащита: {icon}\n\nКонтейнеры:\n{c_text}"
     await cb.message.edit_text(text, parse_mode="Markdown", reply_markup=docker_menu_kb())
     await cb.answer()
@@ -1604,7 +1612,7 @@ def build_health_report():
 
     r = subprocess.run(
         ["iptables", "-C", "OUTPUT", "-m", "set", "--match-set", "blocked_ips", "dst",
-         "-j", "LOG", "--log-prefix", "WHITEVPN_BLOCK: ", "--log-level", "4"],
+         "-m", "limit", "--limit", "10/min", "-j", "LOG", "--log-prefix", "WHITEVPN_BLOCK: ", "--log-level", "4"],
         capture_output=True, timeout=5
     )
     checks.append(f"{'🟢' if r.returncode == 0 else '🔴'} iptables LOG: {'да' if r.returncode == 0 else 'нет'}")

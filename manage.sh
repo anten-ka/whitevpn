@@ -246,17 +246,32 @@ manage_bot() {
     4)
       echo ""
       read -rp "  Bot Token: " new_token
-      read -rp "  Admin ID: " new_admin
+      read -rp "  Admin ID (или несколько через запятую): " new_admin
       if [ -n "$new_token" ] && [ -n "$new_admin" ]; then
-        cat > "$BOT_CONFIG" << BCFG
-{
-  "BOT_TOKEN": "$new_token",
-  "ADMIN_ID": $new_admin
-}
-BCFG
-        chmod 600 "$BOT_CONFIG"
-        systemctl restart block-ips-bot
-        success "Конфигурация обновлена, бот перезапущен."
+        mkdir -p "$CONFIG_DIR"
+        if NEW_TOKEN="$new_token" NEW_ADMIN="$new_admin" BOT_CFG="$BOT_CONFIG" python3 - << 'PYEOF'
+import json, os, sys
+token = os.environ["NEW_TOKEN"].strip()
+raw_ids = [x.strip() for x in os.environ["NEW_ADMIN"].split(",") if x.strip()]
+if not token or not raw_ids or not all(x.lstrip("-").isdigit() for x in raw_ids):
+    sys.exit(1)
+ids = [int(x) for x in raw_ids]
+data = {"BOT_TOKEN": token}
+if len(ids) == 1:
+    data["ADMIN_ID"] = ids[0]
+else:
+    data["ADMIN_IDS"] = ids
+with open(os.environ["BOT_CFG"], "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PYEOF
+        then
+          chmod 600 "$BOT_CONFIG"
+          systemctl restart block-ips-bot
+          success "Конфигурация обновлена, бот перезапущен."
+        else
+          error "Некорректный Admin ID (ожидается число или числа через запятую)."
+        fi
       else
         error "Пустые данные, отмена."
       fi
@@ -280,8 +295,9 @@ uninstall() {
   systemctl stop whitevpn-update.timer 2>/dev/null; systemctl disable whitevpn-update.timer 2>/dev/null
 
   # iptables
-  iptables -D OUTPUT -m set --match-set blocked_ips dst -j LOG --log-prefix "WHITEVPN_BLOCK: " --log-level 4 2>/dev/null
-  iptables -D OUTPUT -m set --match-set blocked_ips dst -j DROP 2>/dev/null
+  while iptables -D OUTPUT -m set --match-set blocked_ips dst -m limit --limit 10/min -j LOG --log-prefix "WHITEVPN_BLOCK: " --log-level 4 2>/dev/null; do :; done
+  while iptables -D OUTPUT -m set --match-set blocked_ips dst -j LOG --log-prefix "WHITEVPN_BLOCK: " --log-level 4 2>/dev/null; do :; done
+  while iptables -D OUTPUT -m set --match-set blocked_ips dst -j DROP 2>/dev/null; do :; done
 
   [ -f "$DOCKER_RULES" ] && bash "$DOCKER_RULES" cleanup 2>/dev/null
 
@@ -292,10 +308,36 @@ uninstall() {
   rm -f /etc/systemd/system/whitevpn-update.timer
   rm -f /etc/systemd/system/whitevpn-firewall.service
   rm -f /etc/systemd/system/ipset-restore.service
-  rm -f /etc/unbound/whitelist-zones.conf /etc/ipset.rules
+
+  # Восстановление шаблона Xray в БД 3x-ui (если сохранялся бэкап)
+  if [ -s "$CONFIG_DIR/xray_template_backup.json" ] && [ -f /etc/x-ui/x-ui.db ]; then
+    python3 -c '
+import sqlite3, sys
+bak, dbp = sys.argv[1], sys.argv[2]
+with open(bak, encoding="utf-8") as f:
+    tpl = f.read()
+con = sqlite3.connect(dbp)
+con.execute("UPDATE settings SET value=? WHERE key=?", (tpl, "xrayTemplateConfig"))
+con.commit()
+con.close()
+' "$CONFIG_DIR/xray_template_backup.json" /etc/x-ui/x-ui.db 2>/dev/null \
+      && { systemctl is-active --quiet x-ui 2>/dev/null && systemctl restart x-ui 2>/dev/null || true; }
+  fi
+
+  # Очистка include-строк WhiteVPN из unbound.conf (или откат бэкапа), чтобы unbound-checkconf оставался валидным
+  local latest_ub_bak
+  latest_ub_bak=$(ls -1t /etc/unbound/unbound.conf.bak.* 2>/dev/null | head -1 || true)
+  if [ -n "$latest_ub_bak" ] && [ -f "$latest_ub_bak" ]; then
+    cp "$latest_ub_bak" /etc/unbound/unbound.conf 2>/dev/null || true
+    rm -f /etc/unbound/unbound.conf.bak.*
+  elif [ -f /etc/unbound/unbound.conf ]; then
+    sed -i '\|/etc/unbound/whitelist-zones.conf|d; \|/etc/unbound/blocked-domains.conf|d' /etc/unbound/unbound.conf 2>/dev/null || true
+  fi
+  rm -f /etc/unbound/whitelist-zones.conf /etc/unbound/blocked-domains.conf /etc/ipset.rules
   systemctl daemon-reload
 
   systemctl stop unbound 2>/dev/null; systemctl disable unbound 2>/dev/null
+  [ -L /etc/resolv.conf ] && rm -f /etc/resolv.conf
   echo 'nameserver 8.8.8.8' > /etc/resolv.conf
 
   rm -f /usr/local/bin/blockme
@@ -335,9 +377,11 @@ disable_blocking() {
     bash "$SYSTEM_DIR/apply_firewall.sh" down
   else
     iptables -D OUTPUT -m set --match-set whitevpn_allow dst -j ACCEPT 2>/dev/null
+    iptables -D OUTPUT -m set --match-set blocked_ips dst -m limit --limit 10/min -j LOG --log-prefix "WHITEVPN_BLOCK: " --log-level 4 2>/dev/null
     iptables -D OUTPUT -m set --match-set blocked_ips dst -j LOG --log-prefix "WHITEVPN_BLOCK: " --log-level 4 2>/dev/null
     iptables -D OUTPUT -m set --match-set blocked_ips dst -j DROP 2>/dev/null
     systemctl stop unbound 2>/dev/null
+    [ -L /etc/resolv.conf ] && rm -f /etc/resolv.conf
     echo 'nameserver 8.8.8.8' > /etc/resolv.conf
     [ -f "$DOCKER_RULES" ] && bash "$DOCKER_RULES" disable 2>/dev/null
   fi

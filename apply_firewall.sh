@@ -75,55 +75,49 @@ save_sets() {
 # не должен ходить: внутренняя сеть, панель на 127.0.0.1, метаданные облака.
 XRAY_MARK=255
 PRIVATE_NETS_HOST="127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10"
+PRIVATE_NETS_HOST_REV="100.64.0.0/10 169.254.0.0/16 192.168.0.0/16 172.16.0.0/12 10.0.0.0/8 127.0.0.0/8"
 
-xray_ssrf_up() {
+host_rules_down() {
   local pnet
-  # исключение: xray резолвит через локальный Unbound 127.0.0.1:53 — не дропать
-  iptables -C OUTPUT -m mark --mark $XRAY_MARK -d 127.0.0.1 -p udp --dport 53 -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -m mark --mark $XRAY_MARK -d 127.0.0.1 -p udp --dport 53 -j ACCEPT
-  iptables -C OUTPUT -m mark --mark $XRAY_MARK -d 127.0.0.1 -p tcp --dport 53 -j ACCEPT 2>/dev/null || iptables -I OUTPUT 1 -m mark --mark $XRAY_MARK -d 127.0.0.1 -p tcp --dport 53 -j ACCEPT
-  # приватные диапазоны (SSRF)
+  while iptables -D OUTPUT -m mark --mark $XRAY_MARK -d 127.0.0.1 -p udp --dport 53 -j ACCEPT 2>/dev/null; do :; done
+  while iptables -D OUTPUT -m mark --mark $XRAY_MARK -d 127.0.0.1 -p tcp --dport 53 -j ACCEPT 2>/dev/null; do :; done
   for pnet in $PRIVATE_NETS_HOST; do
-    iptables -C OUTPUT -m mark --mark $XRAY_MARK -d "$pnet" -j DROP 2>/dev/null || iptables -A OUTPUT -m mark --mark $XRAY_MARK -d "$pnet" -j DROP
+    while iptables -D OUTPUT -m mark --mark $XRAY_MARK -d "$pnet" -j DROP 2>/dev/null; do :; done
   done
-  # DoT (853)
-  iptables -C OUTPUT -m mark --mark $XRAY_MARK -p tcp --dport 853 -j DROP 2>/dev/null || iptables -A OUTPUT -m mark --mark $XRAY_MARK -p tcp --dport 853 -j DROP
-  # DoH (443 tcp+udp) к известным DoH-резолверам
-  iptables -C OUTPUT -m mark --mark $XRAY_MARK -m set --match-set $DOH_SET dst -p tcp --dport 443 -j DROP 2>/dev/null || iptables -A OUTPUT -m mark --mark $XRAY_MARK -m set --match-set $DOH_SET dst -p tcp --dport 443 -j DROP
-  iptables -C OUTPUT -m mark --mark $XRAY_MARK -m set --match-set $DOH_SET dst -p udp --dport 443 -j DROP 2>/dev/null || iptables -A OUTPUT -m mark --mark $XRAY_MARK -m set --match-set $DOH_SET dst -p udp --dport 443 -j DROP
-}
-xray_ssrf_down() {
-  local pnet
-  iptables -D OUTPUT -m mark --mark $XRAY_MARK -d 127.0.0.1 -p udp --dport 53 -j ACCEPT 2>/dev/null
-  iptables -D OUTPUT -m mark --mark $XRAY_MARK -d 127.0.0.1 -p tcp --dport 53 -j ACCEPT 2>/dev/null
-  for pnet in $PRIVATE_NETS_HOST; do
-    iptables -D OUTPUT -m mark --mark $XRAY_MARK -d "$pnet" -j DROP 2>/dev/null
-  done
-  iptables -D OUTPUT -m mark --mark $XRAY_MARK -p tcp --dport 853 -j DROP 2>/dev/null
-  iptables -D OUTPUT -m mark --mark $XRAY_MARK -m set --match-set $DOH_SET dst -p tcp --dport 443 -j DROP 2>/dev/null
-  iptables -D OUTPUT -m mark --mark $XRAY_MARK -m set --match-set $DOH_SET dst -p udp --dport 443 -j DROP 2>/dev/null
+  while iptables -D OUTPUT -m set --match-set "$ALLOW_SET" dst -j ACCEPT 2>/dev/null; do :; done
+  while iptables -D OUTPUT -m mark --mark $XRAY_MARK -p tcp --dport 853 -j DROP 2>/dev/null; do :; done
+  while iptables -D OUTPUT -m mark --mark $XRAY_MARK -p udp --dport 853 -j DROP 2>/dev/null; do :; done
+  while iptables -D OUTPUT -m mark --mark $XRAY_MARK -m set --match-set "$DOH_SET" dst -p tcp --dport 443 -j DROP 2>/dev/null; do :; done
+  while iptables -D OUTPUT -m mark --mark $XRAY_MARK -m set --match-set "$DOH_SET" dst -p udp --dport 443 -j DROP 2>/dev/null; do :; done
+  while iptables -D OUTPUT -m set --match-set "$BLOCK_SET" dst -m limit --limit 10/min -j LOG --log-prefix "$LOG_PREFIX" --log-level 4 2>/dev/null; do :; done
+  while iptables -D OUTPUT -m set --match-set "$BLOCK_SET" dst -j LOG --log-prefix "$LOG_PREFIX" --log-level 4 2>/dev/null; do :; done
+  while iptables -D OUTPUT -m set --match-set "$BLOCK_SET" dst -j DROP 2>/dev/null; do :; done
 }
 
 host_rules_up() {
-  xray_ssrf_up
-  # 1) ACCEPT для белого списка — строго ПЕРВЫМ
-  if ! iptables -C OUTPUT -m set --match-set "$ALLOW_SET" dst -j ACCEPT 2>/dev/null; then
-    iptables -I OUTPUT 1 -m set --match-set "$ALLOW_SET" dst -j ACCEPT
-  fi
-  # 2) LOG перед DROP
-  if ! iptables -C OUTPUT -m set --match-set "$BLOCK_SET" dst -j LOG --log-prefix "$LOG_PREFIX" --log-level 4 2>/dev/null; then
-    iptables -A OUTPUT -m set --match-set "$BLOCK_SET" dst -j LOG --log-prefix "$LOG_PREFIX" --log-level 4
-  fi
-  # 3) DROP
-  if ! iptables -C OUTPUT -m set --match-set "$BLOCK_SET" dst -j DROP 2>/dev/null; then
-    iptables -A OUTPUT -m set --match-set "$BLOCK_SET" dst -j DROP
-  fi
-}
-
-host_rules_down() {
-  xray_ssrf_down
-  iptables -D OUTPUT -m set --match-set "$ALLOW_SET" dst -j ACCEPT 2>/dev/null
-  iptables -D OUTPUT -m set --match-set "$BLOCK_SET" dst -j LOG --log-prefix "$LOG_PREFIX" --log-level 4 2>/dev/null
-  iptables -D OUTPUT -m set --match-set "$BLOCK_SET" dst -j DROP 2>/dev/null
+  local pnet
+  # Снимаем прежние правила (идемпотентность + исправление порядка после v0.9)
+  host_rules_down
+  # Вставляем в начало OUTPUT (-I OUTPUT 1) в обратном порядке, чтобы весь блок
+  # стоял строго ВЫШЕ цепочек UFW (ufw-before-output / ufw-user-output):
+  #   1) Xray mark 255 -> локальный Unbound 127.0.0.1:53 ACCEPT
+  #   2) Xray mark 255 -> приватные сети SSRF DROP (выше whitevpn_allow!)
+  #   3) whitevpn_allow -> ACCEPT
+  #   4) Xray mark 255 -> DoT/DoQ (:853 tcp/udp) и DoH (:443 tcp/udp) DROP
+  #   5) blocked_ips -> rate-limited LOG
+  #   6) blocked_ips -> DROP
+  iptables -I OUTPUT 1 -m set --match-set "$BLOCK_SET" dst -j DROP
+  iptables -I OUTPUT 1 -m set --match-set "$BLOCK_SET" dst -m limit --limit 10/min -j LOG --log-prefix "$LOG_PREFIX" --log-level 4
+  iptables -I OUTPUT 1 -m mark --mark $XRAY_MARK -m set --match-set "$DOH_SET" dst -p udp --dport 443 -j DROP
+  iptables -I OUTPUT 1 -m mark --mark $XRAY_MARK -m set --match-set "$DOH_SET" dst -p tcp --dport 443 -j DROP
+  iptables -I OUTPUT 1 -m mark --mark $XRAY_MARK -p udp --dport 853 -j DROP
+  iptables -I OUTPUT 1 -m mark --mark $XRAY_MARK -p tcp --dport 853 -j DROP
+  iptables -I OUTPUT 1 -m set --match-set "$ALLOW_SET" dst -j ACCEPT
+  for pnet in $PRIVATE_NETS_HOST_REV; do
+    iptables -I OUTPUT 1 -m mark --mark $XRAY_MARK -d "$pnet" -j DROP
+  done
+  iptables -I OUTPUT 1 -m mark --mark $XRAY_MARK -d 127.0.0.1 -p tcp --dport 53 -j ACCEPT
+  iptables -I OUTPUT 1 -m mark --mark $XRAY_MARK -d 127.0.0.1 -p udp --dport 53 -j ACCEPT
 }
 
 # --- DNS --------------------------------------------------------------
@@ -131,11 +125,13 @@ host_rules_down() {
 dns_up() {
   systemctl start unbound 2>/dev/null
   systemctl enable unbound 2>/dev/null
+  [ -L /etc/resolv.conf ] && rm -f /etc/resolv.conf
   echo "nameserver 127.0.0.1" > /etc/resolv.conf
 }
 
 dns_down() {
   systemctl stop unbound 2>/dev/null
+  [ -L /etc/resolv.conf ] && rm -f /etc/resolv.conf
   printf 'nameserver 8.8.8.8\nnameserver 1.1.1.1\n' > /etc/resolv.conf
 }
 
@@ -143,8 +139,8 @@ dns_down() {
 # Проект фильтрует IPv4 (ipset hash:net v4, Unbound do-ip6 no). Чтобы трафик
 # VPN-клиента не ушёл к заблокированному ресурсу по IPv6 мимо фильтра, сохраняем
 # исходное значение net.ipv6.conf.all.forwarding и режем неразрешённый IPv6-форвард
-# через отдельную цепочку WHITEVPN_FWD6 (с пропуском whitevpn_allow6).
-# Хостовый IPv6 (INPUT/OUTPUT: SSH, 3X-UI, docker-proxy, каскад K-3) НЕ трогаем.
+# через отдельную цепочку WHITEVPN_FWD6 (с блокировкой SSRF-диапазонов и пропуском
+# whitevpn_allow6). Хостовый IPv6 (INPUT/OUTPUT: SSH, 3X-UI, docker-proxy, K-3) НЕ трогаем.
 ensure_accept_ra2() {
   sysctl -w net.ipv6.conf.all.accept_ra=2 >/dev/null 2>&1 || true
   sysctl -w net.ipv6.conf.default.accept_ra=2 >/dev/null 2>&1 || true
@@ -160,16 +156,32 @@ ensure_accept_ra2() {
   done
 }
 
+cleanup_legacy_v09_ipv6() {
+  if command -v ip6tables &>/dev/null; then
+    while ip6tables -D FORWARD -j DROP 2>/dev/null; do :; done
+    while ip6tables -D FORWARD -p ipv6-icmp -j ACCEPT 2>/dev/null; do :; done
+    while ip6tables -D FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null; do :; done
+  fi
+}
+
 ipv6_up() {
   mkdir -p "$CONFIG_DIR"
-  local cur_fwd
+  local cur_fwd snap_fwd p6
   cur_fwd=$(sysctl -n net.ipv6.conf.all.forwarding 2>/dev/null || echo 0)
   if [ ! -f "$ORIG_IPV6_FWD_FILE" ]; then
-    echo "$cur_fwd" > "$ORIG_IPV6_FWD_FILE"
+    snap_fwd="$cur_fwd"
+    if [ "$cur_fwd" = "0" ]; then
+      if (command -v ip6tables &>/dev/null && ip6tables -C FORWARD -j DROP 2>/dev/null) \
+        || grep -Eh '^[[:space:]]*net\.ipv6\.conf\.all\.forwarding[[:space:]]*=[[:space:]]*1([[:space:]]|$|#)' /etc/sysctl.conf /etc/sysctl.d/*.conf 2>/dev/null | grep -q '1'; then
+        snap_fwd="1"
+      fi
+    fi
+    echo "$snap_fwd" > "$ORIG_IPV6_FWD_FILE"
   fi
-  if [ "$cur_fwd" = "1" ]; then
+  if [ "$cur_fwd" = "1" ] || grep -qx '1' "$ORIG_IPV6_FWD_FILE" 2>/dev/null; then
     ensure_accept_ra2
   fi
+  cleanup_legacy_v09_ipv6
   sysctl -w net.ipv6.conf.all.forwarding=0 >/dev/null 2>&1
   if command -v ip6tables &>/dev/null; then
     ipset create "$ALLOW6_SET" hash:net family inet6 maxelem 4096 -exist 2>/dev/null || true
@@ -177,6 +189,9 @@ ipv6_up() {
     ip6tables -F "$FWD6_CHAIN"
     ip6tables -A "$FWD6_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
     ip6tables -A "$FWD6_CHAIN" -p ipv6-icmp -j ACCEPT
+    for p6 in ::1/128 fc00::/7 fe80::/10; do
+      ip6tables -A "$FWD6_CHAIN" -d "$p6" -j DROP
+    done
     if ipset list "$ALLOW6_SET" -t &>/dev/null; then
       ip6tables -A "$FWD6_CHAIN" -m set --match-set "$ALLOW6_SET" dst -j ACCEPT
     fi
@@ -186,6 +201,7 @@ ipv6_up() {
 }
 
 ipv6_down() {
+  cleanup_legacy_v09_ipv6
   if command -v ip6tables &>/dev/null; then
     while ip6tables -D FORWARD -j "$FWD6_CHAIN" 2>/dev/null; do :; done
     ip6tables -F "$FWD6_CHAIN" 2>/dev/null

@@ -1,11 +1,17 @@
 import requests
 import json
 import fcntl
+import re
 import subprocess
 import os
 from datetime import datetime
 
 VERSION = "0.10"
+DOMAIN_RE = re.compile(r'[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)+')
+
+
+def is_valid_domain(d):
+    return bool(DOMAIN_RE.fullmatch(d)) and not d.replace(".", "").isdigit()
 
 # Определение директорий
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -109,7 +115,9 @@ def load_whitelist_domains(config=None):
                         continue
                     if "/" in line or line[0].isdigit() or "*" in line or ":" in line:
                         continue  # IP, подсети, wildcard — не домены
-                    whitelist_domains.add(line.lower().rstrip("."))
+                    dom = line.lower().rstrip(".")
+                    if is_valid_domain(dom):
+                        whitelist_domains.add(dom)
         except Exception as e:
             log_to_file(f"Ошибка чтения {cat_file}: {e}")
 
@@ -227,7 +235,9 @@ def write_whitelist_zones(whitelist):
         with open(tmp, "w", encoding="utf-8") as f:
             f.write(f"# WhiteVPN whitelist zones (auto-generated {datetime.now():%Y-%m-%d %H:%M})\n")
             for domain in sorted(whitelist):
-                f.write(f'local-zone: "{domain}." transparent\n')
+                d = domain.strip().lower().rstrip(".")
+                if is_valid_domain(d):
+                    f.write(f'local-zone: "{d}." transparent\n')
         os.rename(tmp, WHITELIST_ZONES_CONF)
         log_to_file(f"whitelist-zones.conf: {len(whitelist)} transparent-зон")
         return True
@@ -306,7 +316,11 @@ def fetch_and_block_domains():
         domains = rule.get("domain", [])
         all_domains.extend([d for d in domains if "." in d])
 
-    unique_domains = set(d.lower().rstrip(".") for d in all_domains)
+    unique_domains = set()
+    for raw_d in all_domains:
+        d = raw_d.strip().lower().rstrip(".")
+        if is_valid_domain(d):
+            unique_domains.add(d)
 
     # Фильтрация по белому списку
     blocked_count_before = len(unique_domains)
@@ -346,7 +360,9 @@ def fetch_and_block_domains():
         temp_conf = BLOCKED_CONF + ".tmp"
         with open(temp_conf, "w", encoding="utf-8") as f:
             for domain in sorted(final_domains):
-                f.write(f'local-zone: "{domain}." always_nxdomain\n')
+                d = domain.strip().lower().rstrip(".")
+                if is_valid_domain(d):
+                    f.write(f'local-zone: "{d}." always_nxdomain\n')
         os.rename(temp_conf, BLOCKED_CONF)
     except IOError as e:
         print(f"Ошибка записи blocked-domains.conf: {e}")
@@ -379,10 +395,14 @@ def fetch_and_block_domains():
             log_to_file(f"Ошибка перезагрузки Unbound: {e}")
 
 
-LOCK_FILE = "/tmp/whitevpn-blockdomains.lock"
+LOCK_FILE = "/run/whitevpn-blockdomains.lock"
+LOCK_FILE_FALLBACK = "/var/log/whitevpn-blockdomains.lock"
 
 if __name__ == "__main__":
-    _lock = open(LOCK_FILE, "w")
+    try:
+        _lock = open(LOCK_FILE, "w")
+    except OSError:
+        _lock = open(LOCK_FILE_FALLBACK, "w")
     try:
         fcntl.flock(_lock, fcntl.LOCK_EX)
     except Exception:

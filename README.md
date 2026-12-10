@@ -53,21 +53,21 @@ WhiteVPN блокирует доступ к нежелательным сайт�
 
 Скрипт `block_ips.py` загружает список IP-адресов с [antifilter.network](https://antifilter.network/download/ip.lst) (~100 000 подсетей), применяет фильтр белого списка и загружает результат в ipset-множество `blocked_ips` формата `hash:net` (до 2 млн записей).
 
-Iptables-правила перехватывают трафик в двух точках: цепочка `OUTPUT` отлавливает трафик от Xray (прокси-VPN), а подцепочка `WHITEVPN_DOCKER` (вызываемая из `DOCKER-USER`) — трафик из Docker-контейнеров (с пропуском `ESTABLISHED,RELATED`, защитой от SSRF, приоритетом белого списка `whitevpn_allow` и блокировкой DoH/DoT). Трафик контейнер→хост контролируется подцепочкой `WHITEVPN_HOSTGUARD` в `INPUT` (пропускает `ESTABLISHED,RELATED` для `docker-proxy` IPv6→IPv4 и DNS `:53`, блокируя SSRF к сервисам хоста). Неразрешённый IPv6-форвардинг клиентов закрывается подцепочкой `WHITEVPN_FWD6` в `ip6tables FORWARD` (с белым списком `whitevpn_allow6`), не затрагивая хостовый IPv6 (`INPUT`/`OUTPUT`). Пакеты на IP из `blocked_ips` логируются с префиксом `WHITEVPN_BLOCK` и дропаются.
+Iptables-правила перехватывают трафик в двух точках: цепочка `OUTPUT` (в самом верху, выше цепочек UFW) отлавливает трафик от Xray (прокси-VPN, `mark 255`), а подцепочка `WHITEVPN_DOCKER` (вызываемая из `DOCKER-USER`) — трафик из Docker-контейнеров (с пропуском `ESTABLISHED,RELATED`, защитой от SSRF, приоритетом белого списка `whitevpn_allow` и блокировкой DoH/DoT). Трафик контейнер→хост контролируется подцепочкой `WHITEVPN_HOSTGUARD` в `INPUT` (пропускает `ESTABLISHED,RELATED` для `docker-proxy` IPv6→IPv4 и DNS `:53`, блокируя SSRF к сервисам хоста). По умолчанию WhiteVPN отключает IPv6-маршрутизацию (`net.ipv6.conf.all.forwarding=0`, сохраняя исходное значение в `/etc/block-ips/orig_ipv6_forwarding` и защищая SLAAC/RA через `accept_ra=2`), а подцепочка `WHITEVPN_FWD6` в `ip6tables FORWARD` (с блокировкой SSRF-диапазонов `::1/128`, `fc00::/7`, `fe80::/10` и белым списком `whitevpn_allow6`) дополнительно страхует пересылаемый IPv6-трафик в случаях, когда форвардинг включается шлюзом или Docker-сервисом. Хостовый IPv6 (`INPUT`/`OUTPUT`) не затрагивается. Пакеты на IP из `blocked_ips` логируются с префиксом `WHITEVPN_BLOCK` и дропаются.
 
 ### Уровень 2: Блокировка по доменам
 
-Скрипт `block_domains.py` загружает список доменов из [Re-filter-lists](https://github.com/1andrevich/Re-filter-lists) (~81 000 доменов), применяет фильтр белого списка и записывает результат в файл `/etc/unbound/blocked-domains.conf` в формате `local-zone: "domain." deny`.
+Скрипт `block_domains.py` загружает список доменов из [Re-filter-lists](https://github.com/1andrevich/Re-filter-lists) (~86 000 доменов), применяет фильтр белого списка, схлопывает поддомены к родительским зонам и записывает результат в `/etc/unbound/blocked-domains.conf` в формате `local-zone: "domain." always_nxdomain` (белый список пишется в `/etc/unbound/whitelist-zones.conf` как `transparent`).
 
-Unbound DNS работает на `127.0.0.1:53` и обслуживает DNS-запросы от сервера. При запросе заблокированного домена Unbound молча отбрасывает запрос (тип `deny`), что приводит к таймауту DNS у клиента. Для незаблокированных доменов Unbound работает как обычный рекурсивный резолвер.
+Unbound DNS работает на `127.0.0.1:53` (или `0.0.0.0:53` с `access-control` для защищаемых Docker-подсетей). При запросе заблокированного домена Unbound мгновенно возвращает `NXDOMAIN` (`always_nxdomain`). Для незаблокированных доменов Unbound работает как рекурсивный/форвардящий резолвер.
 
 ### Принудительная блокировка (force-block)
 
 Некоторые домены (youtube.com, telegram.org и др.) отсутствуют в Re-filter-lists, поскольку они не заблокированы на уровне DNS в источнике. Когда соответствующая категория белого списка **отключена** (например, `youtube=0`), скрипт `block_domains.py` принудительно добавляет эти домены в файл блокировки. Список принудительно блокируемых доменов хранится в словаре `FORCE_BLOCK_DOMAINS` и включает: youtube.com, www.youtube.com, m.youtube.com, youtubei.googleapis.com, i.ytimg.com и другие CDN-домены YouTube (22 домена), а также telegram.org, web.telegram.org, t.me и др. (5 доменов).
 
-### Ограничение Unbound
+### Адаптивный лимит зон Unbound
 
-На VPS с 2 ГБ RAM Unbound зависает при загрузке более ~50 000 доменных зон. Поэтому функция `trim_blocked_domains()` в боте ограничивает файл до 50 000 записей после каждого обновления.
+Лимит доменных зон в `block_domains.py` рассчитывается адаптивно по объёму ОЗУ сервера (~15% RAM из расчёта ~0.45 МБ на 1 000 зон, от `100 000` до `1 000 000`), предотвращая OOM при аномально раздутом внешнем источнике без обрезки реальных списков.
 
 ---
 
@@ -198,19 +198,17 @@ Docker-контейнеры (AmneziaWG, WireGuard и др.) работают в 
 
 ### DNS для Docker
 
-Клиенты VPN в Docker-контейнерах используют DNS-серверы, указанные в конфигурации контейнера (часто 1.1.1.1 или 8.8.8.8). Чтобы DNS-блокировка через Unbound работала, WhiteVPN перехватывает DNS-запросы из Docker-подсетей и перенаправляет их на Unbound через DNAT-правила в таблице NAT.
+Клиенты VPN в Docker-контейнерах используют DNS-серверы, указанные в конфигурации контейнера (часто 1.1.1.1 или 8.8.8.8). Чтобы DNS-блокировка через Unbound работала независимо от клиентских настроек, `docker_rules.sh` создаёт в таблице `nat` выделенную подцепочку `WHITEVPN_DNS` (вызываемую из `PREROUTING`), которая перенаправляет все UDP/TCP запросы на порт `53` из защищаемых Docker-подсетей на `gateway:53` (Unbound), а также блокирует обход через DoT (`:853`) и DoH (`:443` к публичным DoH-резолверам) в `WHITEVPN_DOCKER`.
 
-Функция `_setup_dns_dnat()` автоматически обнаруживает все Docker-сети (`docker network ls` + `docker network inspect`), определяет подсети и gateway-адреса, и для каждой подсети создаёт правила PREROUTING DNAT, перенаправляющие UDP и TCP порт 53 на gateway:53 (где слушает Unbound). Исключение — запросы на 127.0.0.1 (уже идут на Unbound).
-
-При отключении защиты `_remove_dns_dnat()` удаляет все DNAT-правила (с повтором до 3 раз для удаления дубликатов), чтобы контейнеры снова использовали свои оригинальные DNS-серверы.
+При отключении защиты (`apply_firewall.sh down` или `docker_rules.sh disable`) подцепочки `WHITEVPN_DOCKER`, `WHITEVPN_DNS` и `WHITEVPN_HOSTGUARD` атомарно отсоединяются и удаляются без затрагивания чужих правил.
 
 ### Скрипт docker_rules.sh
 
-Управляет iptables-правилами в цепочке `DOCKER-USER`. Поддерживает команды: `scan` (поиск контейнеров), `auto-setup` (автонастройка), `enable`/`disable` (вкл/выкл), `status`, `cleanup` (полная очистка). Конфигурация выбранных контейнеров хранится в `/etc/block-ips/docker_containers.conf`.
+Управляет подцепочками `WHITEVPN_DOCKER`, `WHITEVPN_DNS` и `WHITEVPN_HOSTGUARD`, а также настройками DNS для Unbound и Docker. Поддерживает команды: `scan`, `scan-json`, `auto-setup`, `select`, `enable`/`disable`, `apply-ipt`/`remove-ipt`, `status`, `cleanup`. Конфигурация выбранных контейнеров хранится в `/etc/block-ips/docker_containers.conf`.
 
-### Восстановление после рестарта Docker
+### Восстановление после перезагрузки
 
-При перезапуске Docker цепочка `DOCKER-USER` очищается. Systemd-сервис `docker-block-restore.service` автоматически восстанавливает правила.
+Systemd-сервис `whitevpn-firewall.service` запускает `/opt/block-traffic/apply_firewall.sh boot` после старта сети, Unbound и Docker, восстанавливая наборы `ipset` из `/etc/ipset.rules` и все подцепочки `iptables` / `ip6tables` (если защита не была отключена вручную).
 
 ### host network
 
@@ -290,12 +288,10 @@ whitevpn/
 
 | Юнит | Тип | Назначение |
 |------|-----|------------|
-| `block-ips.service` | oneshot | Обновление IP-списка |
-| `block-ips.timer` | timer | Запуск по расписанию |
-| `block-domains.service` | oneshot | Обновление списка доменов |
-| `block-domains.timer` | timer | Запуск по расписанию |
-| `block-ips-bot.service` | simple | Telegram-бот (автозапуск) |
-| `docker-block-restore.service` | oneshot | Восстановление Docker-правил |
+| `whitevpn-firewall.service` | oneshot | Восстановление ipset и правил iptables/ip6tables при загрузке (`apply_firewall.sh boot`) |
+| `whitevpn-update.service` | oneshot | Обновление списков IP и доменов (`update_all.sh`) |
+| `whitevpn-update.timer` | timer | Ежесуточный запуск обновления списков |
+| `block-ips-bot.service` | simple | Telegram-бот управления (опционально) |
 
 ---
 

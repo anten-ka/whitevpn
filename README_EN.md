@@ -53,21 +53,21 @@ The system uses two blocking layers that work simultaneously: IP-level blocking 
 
 The `block_ips.py` script downloads a list of IP addresses from [antifilter.network](https://antifilter.network/download/ip.lst) (~100,000 subnets), applies whitelist filtering, and loads the result into an ipset called `blocked_ips` using the `hash:net` format (up to 2M entries).
 
-Iptables rules intercept traffic at two points: the `OUTPUT` chain catches traffic from Xray (proxy VPN), while the `WHITEVPN_DOCKER` sub-chain (jumped from `DOCKER-USER`) catches traffic from Docker containers (allowing `ESTABLISHED,RELATED`, enforcing SSRF blocks, prioritizing `whitevpn_allow`, and blocking DoH/DoT). Container-to-host traffic is guarded by `WHITEVPN_HOSTGUARD` in `INPUT` (allowing `ESTABLISHED,RELATED` replies for IPv6->IPv4 `docker-proxy` and `:53` DNS while dropping SSRF attempts to host services). Unapproved IPv6 client forwarding is blocked via `WHITEVPN_FWD6` in `ip6tables FORWARD` (with `whitevpn_allow6` whitelist support) while leaving host IPv6 (`INPUT`/`OUTPUT`) untouched. Packets destined for IPs in `blocked_ips` are logged with `WHITEVPN_BLOCK` and dropped.
+Iptables rules intercept traffic at two points: the `OUTPUT` chain (at the very top, strictly above UFW chains) catches traffic from Xray (proxy VPN, `mark 255`), while the `WHITEVPN_DOCKER` sub-chain (jumped from `DOCKER-USER`) catches traffic from Docker containers (allowing `ESTABLISHED,RELATED`, enforcing SSRF blocks, prioritizing `whitevpn_allow`, and blocking DoH/DoT). Container-to-host traffic is guarded by `WHITEVPN_HOSTGUARD` in `INPUT` (allowing `ESTABLISHED,RELATED` replies for IPv6->IPv4 `docker-proxy` and `:53` DNS while dropping SSRF attempts to host services). By default, WhiteVPN enforces `net.ipv6.conf.all.forwarding=0` (saving the host's prior value in `/etc/block-ips/orig_ipv6_forwarding` and pinning `accept_ra=2` for SLAAC/RA preservation), while the `WHITEVPN_FWD6` sub-chain in `ip6tables FORWARD` (dropping SSRF destinations `::1/128`, `fc00::/7`, `fe80::/10` before allowing `whitevpn_allow6` and dropping all other forwarded IPv6) guards forwarded IPv6 traffic whenever forwarding is enabled by a gateway or Docker service. Host IPv6 (`INPUT`/`OUTPUT`) remains untouched. Packets destined for IPs in `blocked_ips` are logged with `WHITEVPN_BLOCK` and dropped.
 
 ### Layer 2: Domain Blocking
 
-The `block_domains.py` script downloads a domain list from [Re-filter-lists](https://github.com/1andrevich/Re-filter-lists) (~81,000 domains), applies whitelist filtering, and writes the result to `/etc/unbound/blocked-domains.conf` using the format `local-zone: "domain." deny`.
+The `block_domains.py` script downloads a domain list from [Re-filter-lists](https://github.com/1andrevich/Re-filter-lists) (~86,000 domains), applies whitelist filtering, collapses subdomains to parent zones, and writes `/etc/unbound/blocked-domains.conf` using `local-zone: "domain." always_nxdomain` (whitelisted domains are written to `/etc/unbound/whitelist-zones.conf` as `transparent`).
 
-Unbound DNS runs on `127.0.0.1:53` and serves DNS queries for the server. When a blocked domain is queried, Unbound silently drops the request (`deny` type), causing a DNS timeout on the client side. For non-blocked domains, Unbound functions as a normal recursive resolver.
+Unbound DNS runs on `127.0.0.1:53` (or `0.0.0.0:53` with `access-control` for protected Docker subnets). When a blocked domain is queried, Unbound immediately returns `NXDOMAIN` (`always_nxdomain`). For non-blocked domains, Unbound resolves normally.
 
 ### Force-Blocking
 
 Some domains (youtube.com, telegram.org, etc.) are not present in Re-filter-lists since they are not DNS-blocked at the source. When a whitelist category is **disabled** (e.g., `youtube=0`), `block_domains.py` force-adds these domains to the blocklist. The force-block dictionary `FORCE_BLOCK_DOMAINS` includes: youtube.com, www.youtube.com, m.youtube.com, youtubei.googleapis.com, i.ytimg.com, and other YouTube CDN domains (22 total), as well as telegram.org, web.telegram.org, t.me, and others (5 total).
 
-### Unbound Limit
+### Adaptive Unbound Zone Limit
 
-On a VPS with 2 GB RAM, Unbound hangs when loading more than ~50,000 domain zones. The `trim_blocked_domains()` function in the bot caps the file at 50,000 entries after each update.
+The domain zone cap in `block_domains.py` scales adaptively with server RAM (~15% of total RAM at ~0.45 MB per 1,000 zones, bounded between `100,000` and `1,000,000`), protecting small VPS instances against runaway upstream feeds without truncating real blocklists.
 
 ---
 
@@ -198,19 +198,17 @@ Docker containers (AmneziaWG, WireGuard, etc.) run in isolated networks. Their t
 
 ### DNS for Docker
 
-VPN clients in Docker containers use DNS servers specified in the container configuration (often 1.1.1.1 or 8.8.8.8). For DNS blocking via Unbound to work, WhiteVPN intercepts DNS queries from Docker subnets and redirects them to Unbound via DNAT rules in the NAT table.
+VPN clients in Docker containers use DNS servers specified in the container configuration (often 1.1.1.1 or 8.8.8.8). To enforce Unbound DNS filtering regardless of client DNS settings, `docker_rules.sh` creates a dedicated `WHITEVPN_DNS` sub-chain in `nat/PREROUTING` redirecting all UDP and TCP port `53` traffic from protected Docker subnets to `gateway:53` (Unbound), while blocking DoT (`:853`) and DoH (`:443` to public DoH resolvers) in `WHITEVPN_DOCKER`.
 
-The `_setup_dns_dnat()` function automatically discovers all Docker networks (`docker network ls` + `docker network inspect`), identifies subnets and gateway addresses, and for each subnet creates PREROUTING DNAT rules redirecting UDP and TCP port 53 to gateway:53 (where Unbound listens). Exception: queries already destined for 127.0.0.1 (already going to Unbound).
-
-When disabling protection, `_remove_dns_dnat()` removes all DNAT rules (retrying up to 3 times to handle duplicates), so containers revert to their original DNS servers.
+When protection is disabled (`apply_firewall.sh down` or `docker_rules.sh disable`), `WHITEVPN_DOCKER`, `WHITEVPN_DNS`, and `WHITEVPN_HOSTGUARD` are atomically unlinked and deleted without touching neighbor firewall rules.
 
 ### docker_rules.sh
 
-Manages iptables rules in the `DOCKER-USER` chain. Supports commands: `scan` (find containers), `auto-setup` (auto-configure), `enable`/`disable` (on/off), `status`, `cleanup` (full cleanup). Selected container configuration is stored in `/etc/block-ips/docker_containers.conf`.
+Manages the `WHITEVPN_DOCKER`, `WHITEVPN_DNS`, and `WHITEVPN_HOSTGUARD` sub-chains as well as Unbound and Docker DNS settings. Supports commands: `scan`, `scan-json`, `auto-setup`, `select`, `enable`/`disable`, `apply-ipt`/`remove-ipt`, `status`, `cleanup`. Selected container configuration is stored in `/etc/block-ips/docker_containers.conf`.
 
-### Restart Recovery
+### Boot & Restart Recovery
 
-When Docker restarts, the `DOCKER-USER` chain is cleared. The systemd service `docker-block-restore.service` automatically restores the rules.
+The systemd unit `whitevpn-firewall.service` runs `/opt/block-traffic/apply_firewall.sh boot` after network, Unbound, and Docker startup, restoring `ipset` sets from `/etc/ipset.rules` and all `iptables` / `ip6tables` sub-chains (unless protection was manually disabled).
 
 ### host network
 
@@ -290,12 +288,10 @@ whitevpn/
 
 | Unit | Type | Purpose |
 |------|------|---------|
-| `block-ips.service` | oneshot | Update IP blocklist |
-| `block-ips.timer` | timer | Scheduled trigger |
-| `block-domains.service` | oneshot | Update domain blocklist |
-| `block-domains.timer` | timer | Scheduled trigger |
-| `block-ips-bot.service` | simple | Telegram bot (auto-start) |
-| `docker-block-restore.service` | oneshot | Restore Docker rules |
+| `whitevpn-firewall.service` | oneshot | Restore ipsets and iptables/ip6tables rules on boot (`apply_firewall.sh boot`) |
+| `whitevpn-update.service` | oneshot | Update IP and domain blocklists (`update_all.sh`) |
+| `whitevpn-update.timer` | timer | Daily scheduled blocklist refresh |
+| `block-ips-bot.service` | simple | Telegram management bot (optional) |
 
 ---
 
