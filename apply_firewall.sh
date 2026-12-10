@@ -22,10 +22,13 @@
 INSTALL_DIR="/opt/block-traffic"
 CONFIG_DIR="/etc/block-ips"
 STATE_FILE="${CONFIG_DIR}/protection_state"
+ORIG_IPV6_FWD_FILE="${CONFIG_DIR}/orig_ipv6_forwarding"
 IPSET_SAVE_FILE="/etc/ipset.rules"
 BLOCK_SET="blocked_ips"
 ALLOW_SET="whitevpn_allow"
+ALLOW6_SET="whitevpn_allow6"
 DOH_SET="whitevpn_doh"
+FWD6_CHAIN="WHITEVPN_FWD6"
 # Известные IP публичных DoH/DoT-резолверов (выделенные, не CDN — блок на 443/853
 # безопасен). Без этого клиент обходит DNS-блокировку через DNS-over-HTTPS.
 DOH_IPS="1.1.1.1 1.0.0.1 1.1.1.2 1.0.0.2 1.1.1.3 1.0.0.3 8.8.8.8 8.8.4.4 9.9.9.9 9.9.9.10 9.9.9.11 149.112.112.112 149.112.112.10 149.112.112.11 94.140.14.14 94.140.15.15 94.140.14.140 94.140.14.141 208.67.222.222 208.67.220.220 185.228.168.9 185.228.169.9 76.76.2.0 76.76.10.0 45.90.28.0 45.90.30.0 77.88.8.8 77.88.8.1 223.5.5.5 223.6.6.6"
@@ -35,6 +38,7 @@ LOG_PREFIX="WHITEVPN_BLOCK: "
 
 log()     { echo -e "\033[34m[INFO]\033[0m $1"; }
 success() { echo -e "\033[32m[OK]\033[0m $1"; }
+warn()    { echo -e "\033[33m[!]\033[0m $1"; }
 error()   { echo -e "\033[31m[ОШИБКА]\033[0m $1"; }
 
 # --- ipset ------------------------------------------------------------
@@ -47,6 +51,7 @@ ensure_sets() {
   fi
   ipset create "$BLOCK_SET" hash:net maxelem 2097152 -exist
   ipset create "$ALLOW_SET" hash:net maxelem 65536 -exist
+  ipset create "$ALLOW6_SET" hash:net family inet6 maxelem 4096 -exist
   # DoH/DoT-резолверы
   ipset create "$DOH_SET" hash:ip maxelem 1024 -exist
   local dip
@@ -58,6 +63,8 @@ save_sets() {
   {
     ipset save "$BLOCK_SET"
     ipset save "$ALLOW_SET"
+    ipset save "$ALLOW6_SET"
+    ipset save "$DOH_SET"
   } > "${IPSET_SAVE_FILE}.tmp" 2>/dev/null && mv "${IPSET_SAVE_FILE}.tmp" "$IPSET_SAVE_FILE"
   success "ipset сохранён в $IPSET_SAVE_FILE"
 }
@@ -133,25 +140,67 @@ dns_down() {
 }
 
 # --- IPv6 ------------------------------------------------------------
-# Проект фильтрует ТОЛЬКО IPv4 (ipset hash:net v4, Unbound do-ip6 no). Чтобы
-# трафик VPN-клиента не ушёл к заблокированному ресурсу по IPv6 мимо фильтра,
-# отключаем IPv6-форвардинг (трафик клиентов) и режем форвард ip6tables.
-# Хостовый IPv6 (SSH/управление) НЕ трогаем — только форвардинг.
+# Проект фильтрует IPv4 (ipset hash:net v4, Unbound do-ip6 no). Чтобы трафик
+# VPN-клиента не ушёл к заблокированному ресурсу по IPv6 мимо фильтра, сохраняем
+# исходное значение net.ipv6.conf.all.forwarding и режем неразрешённый IPv6-форвард
+# через отдельную цепочку WHITEVPN_FWD6 (с пропуском whitevpn_allow6).
+# Хостовый IPv6 (INPUT/OUTPUT: SSH, 3X-UI, docker-proxy, каскад K-3) НЕ трогаем.
+ensure_accept_ra2() {
+  sysctl -w net.ipv6.conf.all.accept_ra=2 >/dev/null 2>&1 || true
+  sysctl -w net.ipv6.conf.default.accept_ra=2 >/dev/null 2>&1 || true
+  local p iface cur_ra
+  for p in /proc/sys/net/ipv6/conf/*/accept_ra; do
+    [ -f "$p" ] || continue
+    iface=$(basename "$(dirname "$p")")
+    case "$iface" in all|default|lo|docker*|br-*|veth*) continue ;; esac
+    cur_ra=$(cat "$p" 2>/dev/null || echo 0)
+    if [ "$cur_ra" = "1" ]; then
+      sysctl -w "net.ipv6.conf.${iface}.accept_ra=2" >/dev/null 2>&1 || true
+    fi
+  done
+}
+
 ipv6_up() {
+  mkdir -p "$CONFIG_DIR"
+  local cur_fwd
+  cur_fwd=$(sysctl -n net.ipv6.conf.all.forwarding 2>/dev/null || echo 0)
+  if [ ! -f "$ORIG_IPV6_FWD_FILE" ]; then
+    echo "$cur_fwd" > "$ORIG_IPV6_FWD_FILE"
+  fi
+  if [ "$cur_fwd" = "1" ]; then
+    ensure_accept_ra2
+  fi
   sysctl -w net.ipv6.conf.all.forwarding=0 >/dev/null 2>&1
   if command -v ip6tables &>/dev/null; then
-    ip6tables -C FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || ip6tables -I FORWARD 1 -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-    ip6tables -C FORWARD -p ipv6-icmp -j ACCEPT 2>/dev/null || ip6tables -I FORWARD 2 -p ipv6-icmp -j ACCEPT
-    ip6tables -C FORWARD -j DROP 2>/dev/null || ip6tables -A FORWARD -j DROP
+    ipset create "$ALLOW6_SET" hash:net family inet6 maxelem 4096 -exist 2>/dev/null || true
+    ip6tables -N "$FWD6_CHAIN" 2>/dev/null || true
+    ip6tables -F "$FWD6_CHAIN"
+    ip6tables -A "$FWD6_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
+    ip6tables -A "$FWD6_CHAIN" -p ipv6-icmp -j ACCEPT
+    if ipset list "$ALLOW6_SET" -t &>/dev/null; then
+      ip6tables -A "$FWD6_CHAIN" -m set --match-set "$ALLOW6_SET" dst -j ACCEPT
+    fi
+    ip6tables -A "$FWD6_CHAIN" -j DROP
+    ip6tables -C FORWARD -j "$FWD6_CHAIN" 2>/dev/null || ip6tables -I FORWARD 1 -j "$FWD6_CHAIN"
   fi
 }
 
 ipv6_down() {
-  sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1  # вернуть форвардинг (нужен VPN)
   if command -v ip6tables &>/dev/null; then
-    ip6tables -D FORWARD -j DROP 2>/dev/null
-    ip6tables -D FORWARD -p ipv6-icmp -j ACCEPT 2>/dev/null
-    ip6tables -D FORWARD -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null
+    while ip6tables -D FORWARD -j "$FWD6_CHAIN" 2>/dev/null; do :; done
+    ip6tables -F "$FWD6_CHAIN" 2>/dev/null
+    ip6tables -X "$FWD6_CHAIN" 2>/dev/null
+  fi
+  if [ -f "$ORIG_IPV6_FWD_FILE" ]; then
+    local orig_fwd
+    orig_fwd=$(tr -dc '01' < "$ORIG_IPV6_FWD_FILE" | head -c 1)
+    if [ "$orig_fwd" = "1" ]; then
+      ensure_accept_ra2
+      sysctl -w net.ipv6.conf.all.forwarding=1 >/dev/null 2>&1
+    elif [ "$orig_fwd" = "0" ]; then
+      sysctl -w net.ipv6.conf.all.forwarding=0 >/dev/null 2>&1
+    fi
+    rm -f "$ORIG_IPV6_FWD_FILE"
   fi
 }
 
@@ -219,6 +268,7 @@ fw_status() {
   local ok=1
   ipset list "$BLOCK_SET" -t &>/dev/null && echo "ipset $BLOCK_SET: есть ($(ipset list "$BLOCK_SET" -t 2>/dev/null | awk -F: '/Number of entries/{gsub(/ /,"",$2);print $2}') записей)" || { echo "ipset $BLOCK_SET: НЕТ"; ok=0; }
   ipset list "$ALLOW_SET" -t &>/dev/null && echo "ipset $ALLOW_SET: есть ($(ipset list "$ALLOW_SET" -t 2>/dev/null | awk -F: '/Number of entries/{gsub(/ /,"",$2);print $2}') записей)" || { echo "ipset $ALLOW_SET: НЕТ"; ok=0; }
+  ipset list "$ALLOW6_SET" -t &>/dev/null && echo "ipset $ALLOW6_SET: есть ($(ipset list "$ALLOW6_SET" -t 2>/dev/null | awk -F: '/Number of entries/{gsub(/ /,"",$2);print $2}') записей)" || echo "ipset $ALLOW6_SET: НЕТ"
   iptables -C OUTPUT -m set --match-set "$ALLOW_SET" dst -j ACCEPT 2>/dev/null && echo "OUTPUT ACCEPT(whitelist): есть" || { echo "OUTPUT ACCEPT(whitelist): НЕТ"; ok=0; }
   iptables -C OUTPUT -m set --match-set "$BLOCK_SET" dst -j DROP 2>/dev/null && echo "OUTPUT DROP: есть" || { echo "OUTPUT DROP: НЕТ"; ok=0; }
   systemctl is-active --quiet unbound && echo "unbound: активен" || { echo "unbound: НЕ активен"; ok=0; }
@@ -230,12 +280,16 @@ fw_status() {
 
 purge_sets() {
   host_rules_down
+  ipv6_down
+  docker_down
   ipset destroy "$BLOCK_SET" 2>/dev/null
   ipset destroy "$ALLOW_SET" 2>/dev/null
+  ipset destroy "$ALLOW6_SET" 2>/dev/null
   ipset destroy "${BLOCK_SET}_tmp" 2>/dev/null
   ipset destroy "${ALLOW_SET}_tmp" 2>/dev/null
+  ipset destroy "${ALLOW6_SET}_tmp" 2>/dev/null
   ipset destroy "$DOH_SET" 2>/dev/null
-  rm -f "$IPSET_SAVE_FILE"
+  rm -f "$IPSET_SAVE_FILE" "$ORIG_IPV6_FWD_FILE"
   success "ipset-наборы уничтожены"
 }
 
@@ -247,5 +301,5 @@ case "${1:-}" in
   ensure-sets) ensure_sets ;;
   save)        save_sets ;;
   status)      fw_status ;;
-  *) echo "Использование: $0 up|down|boot|ensure-sets|save|status" ;;
+  *) echo "Использование: $0 up|down|purge|boot|ensure-sets|save|status" ;;
 esac

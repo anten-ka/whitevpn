@@ -28,13 +28,17 @@ UNBOUND_CONF="/etc/unbound/unbound.conf"
 IPSET_NAME="blocked_ips"
 ALLOW_SET="whitevpn_allow"
 DOH_SET="whitevpn_doh"
+DOCKER_CHAIN="WHITEVPN_DOCKER"
+DNS_NAT_CHAIN="WHITEVPN_DNS"
+HOSTGUARD_CHAIN="WHITEVPN_HOSTGUARD"
+DOH_IPS="1.1.1.1 1.0.0.1 1.1.1.2 1.0.0.2 1.1.1.3 1.0.0.3 8.8.8.8 8.8.4.4 9.9.9.9 9.9.9.10 9.9.9.11 149.112.112.112 149.112.112.10 149.112.112.11 94.140.14.14 94.140.15.15 94.140.14.140 94.140.14.141 208.67.222.222 208.67.220.220 185.228.168.9 185.228.169.9 76.76.2.0 76.76.10.0 45.90.28.0 45.90.30.0 77.88.8.8 77.88.8.1 223.5.5.5 223.6.6.6"
 DAEMON_JSON="/etc/docker/daemon.json"
 MARKER="# whitevpn-docker"
 LOG_PREFIX="WHITEVPN_BLOCK: "
 # Приватные/служебные диапазоны — VPN-клиент не должен достучаться до внутренней
 # сети сервера (SSRF: панель, соседние контейнеры, облачные метаданные 169.254).
 PRIVATE_NETS="127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10"
-VERSION="0.9"
+VERSION="0.10"
 
 log()     { echo -e "\033[34m[INFO]\033[0m $1"; }
 success() { echo -e "\033[32m[OK]\033[0m $1"; }
@@ -97,6 +101,11 @@ get_configured_pairs() {
 
 get_configured_subnets() {
   get_configured_pairs | cut -d'|' -f1 | sort -u
+}
+
+is_docker_protected() {
+  iptables -C DOCKER-USER -j "$DOCKER_CHAIN" 2>/dev/null \
+    && iptables -S "$DOCKER_CHAIN" 2>/dev/null | grep -q "$IPSET_NAME"
 }
 
 # --- Классификация контейнеров по образу ------------------------------
@@ -323,7 +332,7 @@ scan_json() {
   echo ""
   echo "  ],"
   local prot=false
-  iptables -S DOCKER-USER 2>/dev/null | grep -q "$IPSET_NAME" && prot=true
+  is_docker_protected && prot=true
   echo "  \"protected\": $prot"
   echo "}"
 }
@@ -500,8 +509,8 @@ brief_status() {
     fi
   done < <(docker ps --format $'{{.Names}}\t{{.Image}}' | sort)
   local rules="выкл"
-  iptables -S DOCKER-USER 2>/dev/null | grep -q "$IPSET_NAME" && rules="вкл"
-  echo "  Контейнеров: $total | В защите: $protected | Правила DOCKER-USER: $rules"
+  is_docker_protected && rules="вкл"
+  echo "  Контейнеров: $total | В защите: $protected | Правила DOCKER-USER ($DOCKER_CHAIN): $rules"
   echo ""
 }
 
@@ -626,8 +635,32 @@ select_by_name() {
 }
 
 # =======================================================================
-# ПРАВИЛА IPTABLES (DOCKER-USER + DNAT DNS)
+# ПРАВИЛА IPTABLES (DOCKER-USER -> WHITEVPN_DOCKER + DNAT DNS + HOSTGUARD)
 # =======================================================================
+
+cleanup_legacy_v09_rules() {
+  # Безопасная очистка прямых правил v0.9 (без eval, строго по подсетям конфига)
+  local pairs subnet gateway pnet proto
+  pairs=$(get_configured_pairs)
+  [ -z "$pairs" ] && return 0
+  while IFS='|' read -r subnet gateway; do
+    [ -z "$subnet" ] && continue
+    for pnet in $PRIVATE_NETS; do
+      while iptables -D DOCKER-USER -s "$subnet" -d "$pnet" -j DROP 2>/dev/null; do :; done
+    done
+    while iptables -D DOCKER-USER -s "$subnet" -d "$gateway" -p udp --dport 53 -j ACCEPT 2>/dev/null; do :; done
+    while iptables -D DOCKER-USER -s "$subnet" -d "$gateway" -p tcp --dport 53 -j ACCEPT 2>/dev/null; do :; done
+    while iptables -D DOCKER-USER -s "$subnet" -m set --match-set "$IPSET_NAME" dst -j DROP 2>/dev/null; do :; done
+    while iptables -D DOCKER-USER -s "$subnet" -m set --match-set "$IPSET_NAME" dst -j LOG --log-prefix "$LOG_PREFIX" --log-level 4 2>/dev/null; do :; done
+    while iptables -D DOCKER-USER -s "$subnet" -m set --match-set "$ALLOW_SET" dst -j RETURN 2>/dev/null; do :; done
+    while iptables -D DOCKER-USER -s "$subnet" -p tcp --dport 853 -j DROP 2>/dev/null; do :; done
+    while iptables -D DOCKER-USER -s "$subnet" -m set --match-set "$DOH_SET" dst -p tcp --dport 443 -j DROP 2>/dev/null; do :; done
+    while iptables -D DOCKER-USER -s "$subnet" -m set --match-set "$DOH_SET" dst -p udp --dport 443 -j DROP 2>/dev/null; do :; done
+    for proto in udp tcp; do
+      while iptables -t nat -D PREROUTING -s "$subnet" -p "$proto" --dport 53 ! -d "$gateway" -j DNAT --to-destination "${gateway}:53" 2>/dev/null; do :; done
+    done
+  done <<< "$pairs"
+}
 
 apply_docker_rules() {
   check_docker || return 1
@@ -637,92 +670,97 @@ apply_docker_rules() {
   ipset list "$IPSET_NAME" -t &>/dev/null || { error "ipset '$IPSET_NAME' не существует. Запустите обновление списков."; return 1; }
   ipset create "$ALLOW_SET" hash:net maxelem 65536 -exist
   ipset create "$DOH_SET" hash:ip maxelem 1024 -exist
+  local dip
+  for dip in $DOH_IPS; do ipset add "$DOH_SET" "$dip" -exist 2>/dev/null; done
 
-  log "Применяю правила DOCKER-USER + DNAT DNS..."
+  log "Применяю правила DOCKER-USER ($DOCKER_CHAIN) + DNAT DNS ($DNS_NAT_CHAIN)..."
+  cleanup_legacy_v09_rules
+
+  # 1. Подцепочка фильтрации контейнеров (единый переход из DOCKER-USER, не конфликтует
+  # с goKaskad / UFW и гарантирует детерминированный порядок сверху вниз).
+  iptables -N DOCKER-USER 2>/dev/null || true
+  iptables -N "$DOCKER_CHAIN" 2>/dev/null || true
+  iptables -F "$DOCKER_CHAIN"
+  iptables -A "$DOCKER_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+
+  # 2. Подцепочка принудительного перенаправления DNS в Unbound (nat/PREROUTING)
+  iptables -t nat -N "$DNS_NAT_CHAIN" 2>/dev/null || true
+  iptables -t nat -F "$DNS_NAT_CHAIN"
+
   local subnet gateway proto pnet
   while IFS='|' read -r subnet gateway; do
     [ -z "$subnet" ] && continue
 
-    # Блок приватных диапазонов (SSRF-защита) — ПЕРЕД whitelist, чтобы клиент
-    # не мог достучаться до внутренней сети сервера даже через whitelisted-адрес.
-    for pnet in $PRIVATE_NETS; do
-      if ! iptables -C DOCKER-USER -s "$subnet" -d "$pnet" -j DROP 2>/dev/null; then
-        iptables -I DOCKER-USER 1 -s "$subnet" -d "$pnet" -j DROP
-      fi
-    done
-    # Исключение: gateway:53 (наш Unbound через DNAT) — нужен для DNS. DNAT ниже
-    # перенаправит :53 на gateway; ответ идёт по established, а прямой доступ к
-    # другим портам gateway/приватным — закрыт правилом выше.
-    iptables -C DOCKER-USER -s "$subnet" -d "$gateway" -p udp --dport 53 -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -s "$subnet" -d "$gateway" -p udp --dport 53 -j ACCEPT
-    iptables -C DOCKER-USER -s "$subnet" -d "$gateway" -p tcp --dport 53 -j ACCEPT 2>/dev/null || iptables -I DOCKER-USER 1 -s "$subnet" -d "$gateway" -p tcp --dport 53 -j ACCEPT
+    # DNS к Unbound (gateway:53) — разрешаем до SSRF-блока приватных диапазонов
+    iptables -A "$DOCKER_CHAIN" -s "$subnet" -d "$gateway" -p udp --dport 53 -j ACCEPT
+    iptables -A "$DOCKER_CHAIN" -s "$subnet" -d "$gateway" -p tcp --dport 53 -j ACCEPT
 
-    # Порядок в цепочке: RETURN(белый список) -> LOG -> DROP.
-    # Вставляем в обратном порядке, каждый раз в начало цепочки.
-    if ! iptables -C DOCKER-USER -s "$subnet" -m set --match-set "$IPSET_NAME" dst -j DROP 2>/dev/null; then
-      iptables -I DOCKER-USER 1 -s "$subnet" -m set --match-set "$IPSET_NAME" dst -j DROP
-    fi
-    if ! iptables -C DOCKER-USER -s "$subnet" -m set --match-set "$IPSET_NAME" dst -j LOG --log-prefix "$LOG_PREFIX" --log-level 4 2>/dev/null; then
-      iptables -I DOCKER-USER 1 -s "$subnet" -m set --match-set "$IPSET_NAME" dst -j LOG --log-prefix "$LOG_PREFIX" --log-level 4
-    fi
-    if ! iptables -C DOCKER-USER -s "$subnet" -m set --match-set "$ALLOW_SET" dst -j RETURN 2>/dev/null; then
-      iptables -I DOCKER-USER 1 -s "$subnet" -m set --match-set "$ALLOW_SET" dst -j RETURN
-    fi
-    success "DOCKER-USER: $subnet (whitelist -> LOG -> DROP)"
+    # Блок приватных диапазонов (SSRF-защита) — ПЕРЕД whitelist, чтобы клиент
+    # не мог достучаться до внутренней сети или 169.254.169.254 даже через whitelist.
+    for pnet in $PRIVATE_NETS; do
+      iptables -A "$DOCKER_CHAIN" -s "$subnet" -d "$pnet" -j DROP
+    done
+
+    # Белый список IP — приоритет над DoH и блок-листом
+    iptables -A "$DOCKER_CHAIN" -s "$subnet" -m set --match-set "$ALLOW_SET" dst -j RETURN
+
+    # Блок обхода DNS через DoT (:853) и DoH (:443 к известным резолверам)
+    iptables -A "$DOCKER_CHAIN" -s "$subnet" -p tcp --dport 853 -j DROP
+    iptables -A "$DOCKER_CHAIN" -s "$subnet" -m set --match-set "$DOH_SET" dst -p tcp --dport 443 -j DROP
+    iptables -A "$DOCKER_CHAIN" -s "$subnet" -m set --match-set "$DOH_SET" dst -p udp --dport 443 -j DROP
+
+    # Блок-лист IP: LOG -> DROP
+    iptables -A "$DOCKER_CHAIN" -s "$subnet" -m set --match-set "$IPSET_NAME" dst -j LOG --log-prefix "$LOG_PREFIX" --log-level 4
+    iptables -A "$DOCKER_CHAIN" -s "$subnet" -m set --match-set "$IPSET_NAME" dst -j DROP
+    success "$DOCKER_CHAIN: $subnet (ESTABLISHED -> DNS -> SSRF -> whitelist -> DoT/DoH -> LOG -> DROP)"
 
     # DNAT: любой DNS-запрос из контейнера принудительно попадает в Unbound.
-    # Клиент VPN может указать свой DNS (1.1.1.1 и т.п.) — фильтрация всё равно сработает.
     for proto in udp tcp; do
-      if ! iptables -t nat -C PREROUTING -s "$subnet" -p "$proto" --dport 53 ! -d "$gateway" -j DNAT --to-destination "${gateway}:53" 2>/dev/null; then
-        iptables -t nat -I PREROUTING -s "$subnet" -p "$proto" --dport 53 ! -d "$gateway" -j DNAT --to-destination "${gateway}:53"
-      fi
+      iptables -t nat -A "$DNS_NAT_CHAIN" -s "$subnet" ! -d "$gateway" -p "$proto" --dport 53 -j DNAT --to-destination "${gateway}:53"
     done
-    # DoT (853) + DoH (443 к известным резолверам) — обход DNS-блока
-    iptables -C DOCKER-USER -s "$subnet" -p tcp --dport 853 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -s "$subnet" -p tcp --dport 853 -j DROP
-    iptables -C DOCKER-USER -s "$subnet" -m set --match-set "$DOH_SET" dst -p tcp --dport 443 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -s "$subnet" -m set --match-set "$DOH_SET" dst -p tcp --dport 443 -j DROP
-    iptables -C DOCKER-USER -s "$subnet" -m set --match-set "$DOH_SET" dst -p udp --dport 443 -j DROP 2>/dev/null || iptables -I DOCKER-USER 1 -s "$subnet" -m set --match-set "$DOH_SET" dst -p udp --dport 443 -j DROP
     success "DNAT DNS: $subnet -> ${gateway}:53"
   done <<< "$pairs"
 
-  # Host-guard: трафик контейнер->ХОСТ (gateway IP) идёт через INPUT, а не
-  # DOCKER-USER. Без этого VPN-клиент достучится до сервисов хоста (панель x-ui,
-  # SSH) по IP gateway. Отдельная цепочка: пускаем только DNS к gateway:53,
-  # остальное контейнер->хост режем. Не-docker трафик (наш SSH) не матчится.
-  iptables -N WHITEVPN_HOSTGUARD 2>/dev/null
-  iptables -F WHITEVPN_HOSTGUARD
+  iptables -C DOCKER-USER -j "$DOCKER_CHAIN" 2>/dev/null || iptables -I DOCKER-USER 1 -j "$DOCKER_CHAIN"
+  iptables -t nat -C PREROUTING -j "$DNS_NAT_CHAIN" 2>/dev/null || iptables -t nat -I PREROUTING 1 -j "$DNS_NAT_CHAIN"
+
+  # 3. Host-guard: трафик контейнер->ХОСТ (gateway IP) идёт через INPUT, а не
+  # DOCKER-USER. Первым правилом пропускаем ESTABLISHED,RELATED — иначе ответные
+  # пакеты контейнера к хосту (docker-proxy для IPv6 UDP/TCP портов AmneziaWG /
+  # WireGuard, healthcheck'и) дропаются! Новые попытки (NEW/INVALID) из контейнера
+  # к сервисам хоста (SSH :22, панель x-ui и др.), кроме DNS :53, режутся.
+  iptables -N "$HOSTGUARD_CHAIN" 2>/dev/null || true
+  iptables -F "$HOSTGUARD_CHAIN"
+  iptables -A "$HOSTGUARD_CHAIN" -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
   local sn
   while IFS= read -r sn; do
     [ -z "$sn" ] && continue
-    iptables -A WHITEVPN_HOSTGUARD -s "$sn" -p udp --dport 53 -j RETURN
-    iptables -A WHITEVPN_HOSTGUARD -s "$sn" -p tcp --dport 53 -j RETURN
-    iptables -A WHITEVPN_HOSTGUARD -s "$sn" -j DROP
+    iptables -A "$HOSTGUARD_CHAIN" -s "$sn" -p udp --dport 53 -j RETURN
+    iptables -A "$HOSTGUARD_CHAIN" -s "$sn" -p tcp --dport 53 -j RETURN
+    iptables -A "$HOSTGUARD_CHAIN" -s "$sn" -j DROP
   done <<< "$(get_configured_subnets)"
-  iptables -C INPUT -j WHITEVPN_HOSTGUARD 2>/dev/null || iptables -I INPUT 1 -j WHITEVPN_HOSTGUARD
+  iptables -C INPUT -j "$HOSTGUARD_CHAIN" 2>/dev/null || iptables -I INPUT 1 -j "$HOSTGUARD_CHAIN"
 }
 
 remove_docker_rules() {
   log "Удаляю правила Docker-блокировки..."
   local removed=0
 
-  while IFS= read -r rule; do
-    [ -z "$rule" ] && continue
-    eval "iptables -D DOCKER-USER ${rule#-A DOCKER-USER }" 2>/dev/null && ((removed++))
-  done < <(iptables -S DOCKER-USER 2>/dev/null | grep -E "match-set ($IPSET_NAME|$ALLOW_SET) dst")
-  # приватные DROP и gateway:53 ACCEPT
-  while IFS= read -r rule; do
-    [ -z "$rule" ] && continue
-    eval "iptables -D DOCKER-USER ${rule#-A DOCKER-USER }" 2>/dev/null && ((removed++))
-  done < <(iptables -S DOCKER-USER 2>/dev/null | grep -E "10.0.0.0/8|127.0.0.0/8|172.16.0.0/12|192.168.0.0/16|169.254|100.64|dport 53 -j ACCEPT|dport 853|whitevpn_doh")
+  cleanup_legacy_v09_rules
 
-  while IFS= read -r rule; do
-    [ -z "$rule" ] && continue
-    eval "iptables -t nat -D PREROUTING ${rule#-A PREROUTING }" 2>/dev/null && ((removed++))
-  done < <(iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- '--dport 53 .*--to-destination')
+  while iptables -D DOCKER-USER -j "$DOCKER_CHAIN" 2>/dev/null; do ((removed++)); done
+  iptables -F "$DOCKER_CHAIN" 2>/dev/null && ((removed++))
+  iptables -X "$DOCKER_CHAIN" 2>/dev/null
 
-  # host-guard
-  iptables -D INPUT -j WHITEVPN_HOSTGUARD 2>/dev/null
-  iptables -F WHITEVPN_HOSTGUARD 2>/dev/null
-  iptables -X WHITEVPN_HOSTGUARD 2>/dev/null
-  success "Удалено правил: $removed"
+  while iptables -t nat -D PREROUTING -j "$DNS_NAT_CHAIN" 2>/dev/null; do ((removed++)); done
+  iptables -t nat -F "$DNS_NAT_CHAIN" 2>/dev/null && ((removed++))
+  iptables -t nat -X "$DNS_NAT_CHAIN" 2>/dev/null
+
+  while iptables -D INPUT -j "$HOSTGUARD_CHAIN" 2>/dev/null; do ((removed++)); done
+  iptables -F "$HOSTGUARD_CHAIN" 2>/dev/null && ((removed++))
+  iptables -X "$HOSTGUARD_CHAIN" 2>/dev/null
+
+  success "Удалено подцепочек/переходов: $removed"
 }
 
 # =======================================================================
@@ -887,19 +925,33 @@ show_docker_status() {
   fi
   echo ""
 
-  echo "  Правила DOCKER-USER:"
+  echo "  Правила DOCKER-USER ($DOCKER_CHAIN):"
   local rules
-  rules=$(iptables -S DOCKER-USER 2>/dev/null | grep -E "$IPSET_NAME|$ALLOW_SET" || true)
-  if [ -n "$rules" ]; then
+  if is_docker_protected; then
+    rules=$(iptables -S "$DOCKER_CHAIN" 2>/dev/null | grep '^-A' || true)
     echo "$rules" | while IFS= read -r line; do echo "    $line"; done
   else
     echo "    (нет правил)"
   fi
   echo ""
 
-  echo "  DNAT DNS (nat/PREROUTING):"
+  echo "  Host-guard (INPUT -> $HOSTGUARD_CHAIN):"
+  local hg
+  if iptables -C INPUT -j "$HOSTGUARD_CHAIN" 2>/dev/null; then
+    hg=$(iptables -S "$HOSTGUARD_CHAIN" 2>/dev/null | grep '^-A' || true)
+    echo "$hg" | while IFS= read -r line; do echo "    $line"; done
+  else
+    echo "    (нет правил)"
+  fi
+  echo ""
+
+  echo "  DNAT DNS (nat/PREROUTING -> $DNS_NAT_CHAIN):"
   local dnat
-  dnat=$(iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- '--dport 53 .*--to-destination' || true)
+  if iptables -t nat -C PREROUTING -j "$DNS_NAT_CHAIN" 2>/dev/null; then
+    dnat=$(iptables -t nat -S "$DNS_NAT_CHAIN" 2>/dev/null | grep '^-A' || true)
+  else
+    dnat=""
+  fi
   if [ -n "$dnat" ]; then
     echo "$dnat" | while IFS= read -r line; do echo "    $line"; done
   else

@@ -7,7 +7,7 @@ import shutil
 import ipaddress
 from datetime import datetime
 
-VERSION = "0.9"
+VERSION = "0.10"
 
 # Определение директорий
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -21,6 +21,7 @@ APPLY_FIREWALL = os.path.join(PROJECT_DIR, "apply_firewall.sh")
 
 BLOCK_SET = "blocked_ips"
 ALLOW_SET = "whitevpn_allow"
+ALLOW6_SET = "whitevpn_allow6"
 MAXELEM = 2097152
 
 # Источники списка заблокированных IP (основной + резервные)
@@ -77,7 +78,7 @@ def load_whitelist_config():
 
 
 def load_whitelist_networks():
-    """Загрузить IPv4-подсети из включённых категорий белого списка."""
+    """Загрузить IPv4- и IPv6-подсети из включённых категорий белого списка."""
     config = load_whitelist_config()
     whitelist_nets = []
 
@@ -100,11 +101,14 @@ def load_whitelist_networks():
                     line = line.strip()
                     if not line or line.startswith("#"):
                         continue
-                    if not line[0].isdigit():
+                    if not (line[0].isdigit() or ":" in line):
                         continue  # домены пропускаем
                     try:
                         net = ipaddress.ip_network(line, strict=False)
-                        if net.version == 4:
+                        if net.prefixlen == 0:
+                            log_to_file(f"Пропущена нулевая маска в whitelist ({cat_name}): {line}")
+                            continue
+                        if net.version in (4, 6):
                             whitelist_nets.append(net)
                     except ValueError:
                         pass
@@ -116,7 +120,11 @@ def load_whitelist_networks():
             whitelist_nets.append(ipaddress.ip_network(net_str, strict=False))
         except ValueError:
             pass
-    log_to_file(f"Загружено {len(whitelist_nets)} IPv4-подсетей в белый список (вкл. инфраструктуру)")
+    v4_cnt = sum(1 for n in whitelist_nets if n.version == 4)
+    v6_cnt = sum(1 for n in whitelist_nets if n.version == 6)
+    log_to_file(
+        f"Загружено подсетей в белый список: {v4_cnt} IPv4 + {v6_cnt} IPv6 (вкл. инфраструктуру)"
+    )
     return whitelist_nets
 
 
@@ -136,27 +144,28 @@ def is_ip_whitelisted(ip_str, whitelist_nets):
     return False
 
 
-def swap_set(set_name, entries, maxelem):
+def swap_set(set_name, entries, maxelem, family="inet"):
     """Атомарно заменить содержимое ipset через временный набор и swap.
 
     Нет окна «без защиты»: старый набор работает, пока наполняется временный.
     """
     tmp = f"{set_name}_tmp"
     run(["ipset", "destroy", tmp])  # на случай мусора от прошлого запуска
-    r = run(["ipset", "create", tmp, "hash:net", "maxelem", str(maxelem)])
+    r = run(["ipset", "create", tmp, "hash:net", "family", family, "maxelem", str(maxelem)])
     if r.returncode != 0:
         log_to_file(f"Не удалось создать временный ipset {tmp}: {r.stderr}")
         return False
 
-    lines = "".join(f"add {tmp} {e} -exist\n" for e in entries)
-    r = subprocess.run(["ipset", "restore"], input=lines, text=True, capture_output=True)
-    if r.returncode != 0:
-        log_to_file(f"Ошибка наполнения {tmp}: {r.stderr}")
-        run(["ipset", "destroy", tmp])
-        return False
+    if entries:
+        lines = "".join(f"add {tmp} {e} -exist\n" for e in entries)
+        r = subprocess.run(["ipset", "restore"], input=lines, text=True, capture_output=True)
+        if r.returncode != 0:
+            log_to_file(f"Ошибка наполнения {tmp}: {r.stderr}")
+            run(["ipset", "destroy", tmp])
+            return False
 
     # Основной набор должен существовать до swap
-    run(["ipset", "create", set_name, "hash:net", "maxelem", str(maxelem), "-exist"])
+    run(["ipset", "create", set_name, "hash:net", "family", family, "maxelem", str(maxelem), "-exist"])
     r = run(["ipset", "swap", tmp, set_name])
     if r.returncode != 0:
         log_to_file(f"Ошибка swap {tmp} <-> {set_name}: {r.stderr}")
@@ -167,12 +176,16 @@ def swap_set(set_name, entries, maxelem):
 
 
 def update_allow_set(whitelist_nets):
-    """Наполнить ipset белого списка (whitevpn_allow)."""
-    entries = [str(n) for n in whitelist_nets]
-    if swap_set(ALLOW_SET, entries, 65536):
-        log_to_file(f"ipset {ALLOW_SET}: {len(entries)} подсетей")
-        return True
-    return False
+    """Наполнить ipset белого списка (whitevpn_allow для IPv4, whitevpn_allow6 для IPv6)."""
+    entries_v4 = [str(n) for n in whitelist_nets if n.version == 4]
+    entries_v6 = [str(n) for n in whitelist_nets if n.version == 6]
+    ok4 = swap_set(ALLOW_SET, entries_v4, 65536, family="inet")
+    if ok4:
+        log_to_file(f"ipset {ALLOW_SET}: {len(entries_v4)} IPv4-подсетей")
+    ok6 = swap_set(ALLOW6_SET, entries_v6, 4096, family="inet6")
+    if ok6:
+        log_to_file(f"ipset {ALLOW6_SET}: {len(entries_v6)} IPv6-подсетей")
+    return ok4 and ok6
 
 
 def block_ips(ip_list, whitelist_nets):
@@ -184,10 +197,11 @@ def block_ips(ip_list, whitelist_nets):
         return False
 
     # Фильтрация: убираем подсети, целиком входящие в белый список
+    whitelist_v4 = [n for n in whitelist_nets if n.version == 4]
     filtered_ips = []
     whitelisted_count = 0
     for ip in new_ips:
-        if is_ip_whitelisted(ip, whitelist_nets):
+        if is_ip_whitelisted(ip, whitelist_v4):
             whitelisted_count += 1
         else:
             filtered_ips.append(ip)

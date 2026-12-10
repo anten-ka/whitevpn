@@ -12,3 +12,6 @@ add_putty_key*
 b64_*
 yes.txt
 release_body*
+__pycache__/
+*.pyc
+*.pyo

@@ -1,4 +1,4 @@
-![Version](https://img.shields.io/badge/version-0.7-blue)
+![Version](https://img.shields.io/badge/version-0.10-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%2022.04+-orange)
 
@@ -37,9 +37,9 @@ WhiteVPN блокирует доступ к нежелательным сайт�
                     │  DNS: Unbound 127.0.0.1  │              │
                     │                          │     Unbound DNS ──► deny (NXDOMAIN)
                     │                          │
-  WG-клиент ──────► │  AmneziaWG (Docker)      │──► iptables DOCKER-USER ──► ipset DROP
+  WG-клиент ──────► │  AmneziaWG (Docker)      │──► DOCKER-USER -> WHITEVPN_DOCKER ──► ipset DROP
                     │  DNS: DNAT → Unbound     │              │
-                    │                          │     Unbound DNS ──► deny (NXDOMAIN)
+                    │                          │     Unbound DNS ──► always_nxdomain
                     └──────────────────────────┘
 ```
 
@@ -53,7 +53,7 @@ WhiteVPN блокирует доступ к нежелательным сайт�
 
 Скрипт `block_ips.py` загружает список IP-адресов с [antifilter.network](https://antifilter.network/download/ip.lst) (~100 000 подсетей), применяет фильтр белого списка и загружает результат в ipset-множество `blocked_ips` формата `hash:net` (до 2 млн записей).
 
-Iptables-правила перехватывают трафик в двух точках: цепочка `OUTPUT` отлавливает трафик от Xray (прокси-VPN), а цепочка `DOCKER-USER` — трафик из Docker-контейнеров. Пакеты на IP из `blocked_ips` сначала логируются с префиксом `WHITEVPN_BLOCK`, а затем дропаются.
+Iptables-правила перехватывают трафик в двух точках: цепочка `OUTPUT` отлавливает трафик от Xray (прокси-VPN), а подцепочка `WHITEVPN_DOCKER` (вызываемая из `DOCKER-USER`) — трафик из Docker-контейнеров (с пропуском `ESTABLISHED,RELATED`, защитой от SSRF, приоритетом белого списка `whitevpn_allow` и блокировкой DoH/DoT). Трафик контейнер→хост контролируется подцепочкой `WHITEVPN_HOSTGUARD` в `INPUT` (пропускает `ESTABLISHED,RELATED` для `docker-proxy` IPv6→IPv4 и DNS `:53`, блокируя SSRF к сервисам хоста). Неразрешённый IPv6-форвардинг клиентов закрывается подцепочкой `WHITEVPN_FWD6` в `ip6tables FORWARD` (с белым списком `whitevpn_allow6`), не затрагивая хостовый IPv6 (`INPUT`/`OUTPUT`). Пакеты на IP из `blocked_ips` логируются с префиксом `WHITEVPN_BLOCK` и дропаются.
 
 ### Уровень 2: Блокировка по доменам
 
@@ -165,7 +165,7 @@ python3 /opt/block-traffic/blocked-ips/block_ips.py
 
 **Telegram** (`telegram=1/0`) — при включении исключает домены и IP-подсети Telegram (AS62041, AS59930, AS62014). Источник: [v2fly](https://github.com/v2fly/domain-list-community/blob/master/data/telegram) плюс 19 доп. доменов. При **отключении** домены telegram.org, t.me, web.telegram.org и др. принудительно блокируются.
 
-**Пользовательские** (`custom=1/0`) — домены и IP-адреса, добавленные вручную через бот. Поддерживается добавление, удаление, очистка, импорт/экспорт.
+**Пользовательские** (`custom=1/0`) — домены, IPv4- и IPv6-адреса/подсети (`whitevpn_allow` / `whitevpn_allow6`), добавленные вручную через бот или CLI. Поддерживается добавление, удаление, очистка, импорт/экспорт.
 
 ### Конфигурация
 
@@ -194,7 +194,7 @@ custom=1
 
 ### Принцип работы
 
-Docker-контейнеры (AmneziaWG, WireGuard и др.) работают в изолированных сетях. Их трафик проходит через цепочку `FORWARD`, а не `OUTPUT`, поэтому стандартные правила iptables не действуют. WhiteVPN использует цепочку `DOCKER-USER` (которую Docker не перезаписывает при рестарте) для блокировки трафика из контейнеров на IP из ipset `blocked_ips`.
+Docker-контейнеры (AmneziaWG, WireGuard и др.) работают в изолированных сетях. Их трафик проходит через цепочку `FORWARD`, а не `OUTPUT`, поэтому стандартные правила iptables не действуют. WhiteVPN использует выделенные подцепочки `WHITEVPN_DOCKER` (в `DOCKER-USER`), `WHITEVPN_DNS` (в `nat/PREROUTING`) и `WHITEVPN_HOSTGUARD` (в `INPUT`), что исключает конфликты с соседними правилами (`goKaskad`, UFW) и сохраняет работу IPv6-портов контейнеров через `docker-proxy`.
 
 ### DNS для Docker
 
@@ -244,6 +244,7 @@ Systemd-таймеры запускают обновление списков п
 
 ```
 whitevpn/
+├── apply_firewall.sh          # Единая точка управления правилами (up/down/purge/boot/status)
 ├── install.sh                 # Основной установщик
 ├── install_bot.sh             # Установщик Telegram-бота
 ├── manage.sh                  # CLI-меню (→ /usr/local/bin/blockme)
@@ -304,13 +305,16 @@ whitevpn/
 
 ```bash
 # Статус защиты
+/opt/block-traffic/apply_firewall.sh status
 systemctl status unbound
 iptables -L OUTPUT -n | grep blocked_ips
-ipset list blocked_ips | head -5
+ipset list blocked_ips -t
 
-# Статус Docker-защиты
-iptables -L DOCKER-USER -n
-iptables -t nat -L PREROUTING -n | grep DNAT
+# Статус Docker-защиты и IPv6
+iptables -L WHITEVPN_DOCKER -n
+iptables -L WHITEVPN_HOSTGUARD -n
+iptables -t nat -L WHITEVPN_DNS -n
+ip6tables -L WHITEVPN_FWD6 -n
 
 # DNS-тест (заблокированный домен → таймаут, разрешённый → IP)
 dig @127.0.0.1 example-blocked.com +short +time=3
@@ -325,7 +329,7 @@ wc -l /etc/unbound/blocked-domains.conf
 
 **Unbound не запускается** — проверьте `journalctl -u unbound -n 20`. Частая причина — слишком много доменов (более 50К). Обрежьте файл: `head -50000 /etc/unbound/blocked-domains.conf > /tmp/bd.conf && mv /tmp/bd.conf /etc/unbound/blocked-domains.conf && systemctl restart unbound`.
 
-**YouTube не блокируется при youtube=0** — домены youtube.com не входят в Re-filter-lists. Убедитесь, что используется block_domains.py v0.7+, который содержит `FORCE_BLOCK_DOMAINS`.
+**YouTube не блокируется при youtube=0** — домены youtube.com не входят в Re-filter-lists. Убедитесь, что используется block_domains.py v0.10+, который содержит `FORCE_BLOCK_DOMAINS`.
 
 **Docker-контейнер не блокируется** — проверьте, что контейнер выбран (`docker_rules.sh status`), правила DNAT на месте (`iptables -t nat -L PREROUTING -n`), и Unbound слушает на gateway-адресе Docker-сети.
 

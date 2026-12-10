@@ -1,4 +1,4 @@
-![Version](https://img.shields.io/badge/version-0.7-blue)
+![Version](https://img.shields.io/badge/version-0.10-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%2022.04+-orange)
 
@@ -37,9 +37,9 @@ WhiteVPN blocks access to unwanted websites and IP addresses at the VPN server l
                     │  DNS: Unbound 127.0.0.1  │              │
                     │                          │     Unbound DNS ──► deny (NXDOMAIN)
                     │                          │
-  WG client ──────► │  AmneziaWG (Docker)      │──► iptables DOCKER-USER ──► ipset DROP
+  WG client ──────► │  AmneziaWG (Docker)      │──► DOCKER-USER -> WHITEVPN_DOCKER ──► ipset DROP
                     │  DNS: DNAT → Unbound     │              │
-                    │                          │     Unbound DNS ──► deny (NXDOMAIN)
+                    │                          │     Unbound DNS ──► always_nxdomain
                     └──────────────────────────┘
 ```
 
@@ -53,7 +53,7 @@ The system uses two blocking layers that work simultaneously: IP-level blocking 
 
 The `block_ips.py` script downloads a list of IP addresses from [antifilter.network](https://antifilter.network/download/ip.lst) (~100,000 subnets), applies whitelist filtering, and loads the result into an ipset called `blocked_ips` using the `hash:net` format (up to 2M entries).
 
-Iptables rules intercept traffic at two points: the `OUTPUT` chain catches traffic from Xray (proxy VPN), while the `DOCKER-USER` chain catches traffic from Docker containers. Packets destined for IPs in `blocked_ips` are first logged with the `WHITEVPN_BLOCK` prefix, then dropped.
+Iptables rules intercept traffic at two points: the `OUTPUT` chain catches traffic from Xray (proxy VPN), while the `WHITEVPN_DOCKER` sub-chain (jumped from `DOCKER-USER`) catches traffic from Docker containers (allowing `ESTABLISHED,RELATED`, enforcing SSRF blocks, prioritizing `whitevpn_allow`, and blocking DoH/DoT). Container-to-host traffic is guarded by `WHITEVPN_HOSTGUARD` in `INPUT` (allowing `ESTABLISHED,RELATED` replies for IPv6->IPv4 `docker-proxy` and `:53` DNS while dropping SSRF attempts to host services). Unapproved IPv6 client forwarding is blocked via `WHITEVPN_FWD6` in `ip6tables FORWARD` (with `whitevpn_allow6` whitelist support) while leaving host IPv6 (`INPUT`/`OUTPUT`) untouched. Packets destined for IPs in `blocked_ips` are logged with `WHITEVPN_BLOCK` and dropped.
 
 ### Layer 2: Domain Blocking
 
@@ -165,7 +165,7 @@ Whitelists allow you to exclude specific resources from blocking. The system sup
 
 **Telegram** (`telegram=1/0`) — when enabled, excludes Telegram domains and IP subnets (AS62041, AS59930, AS62014). Source: [v2fly](https://github.com/v2fly/domain-list-community/blob/master/data/telegram) plus 19 additional domains. When **disabled**, domains like telegram.org, t.me, web.telegram.org, etc. are force-blocked.
 
-**Custom** (`custom=1/0`) — domains and IP addresses added manually through the bot. Supports add, delete, clear, import/export.
+**Custom** (`custom=1/0`) — domains, IPv4, and IPv6 addresses/subnets (`whitevpn_allow` / `whitevpn_allow6`) added manually through the bot or CLI. Supports add, delete, clear, import/export.
 
 ### Configuration
 
@@ -194,7 +194,7 @@ Through the "Whitelist" menu: toggle categories on/off (Telegram, YouTube, Custo
 
 ### How It Works
 
-Docker containers (AmneziaWG, WireGuard, etc.) run in isolated networks. Their traffic goes through the `FORWARD` chain, not `OUTPUT`, so standard iptables rules don't apply. WhiteVPN uses the `DOCKER-USER` chain (which Docker does not overwrite on restart) to block traffic from containers to IPs in the `blocked_ips` ipset.
+Docker containers (AmneziaWG, WireGuard, etc.) run in isolated networks. Their traffic goes through the `FORWARD` chain, not `OUTPUT`, so standard iptables rules don't apply. WhiteVPN uses dedicated sub-chains `WHITEVPN_DOCKER` (in `DOCKER-USER`), `WHITEVPN_DNS` (in `nat/PREROUTING`), and `WHITEVPN_HOSTGUARD` (in `INPUT`), avoiding conflicts with neighbor rules (`goKaskad`, UFW) and preserving container IPv6 ports via `docker-proxy`.
 
 ### DNS for Docker
 
@@ -244,6 +244,7 @@ Systemd timers run list updates on a schedule. The bot additionally updates list
 
 ```
 whitevpn/
+├── apply_firewall.sh          # Unified firewall controller (up/down/purge/boot/status)
 ├── install.sh                 # Main installer
 ├── install_bot.sh             # Telegram bot installer
 ├── manage.sh                  # CLI menu (→ /usr/local/bin/blockme)
@@ -304,13 +305,16 @@ whitevpn/
 
 ```bash
 # Protection status
+/opt/block-traffic/apply_firewall.sh status
 systemctl status unbound
 iptables -L OUTPUT -n | grep blocked_ips
-ipset list blocked_ips | head -5
+ipset list blocked_ips -t
 
-# Docker protection status
-iptables -L DOCKER-USER -n
-iptables -t nat -L PREROUTING -n | grep DNAT
+# Docker & IPv6 protection status
+iptables -L WHITEVPN_DOCKER -n
+iptables -L WHITEVPN_HOSTGUARD -n
+iptables -t nat -L WHITEVPN_DNS -n
+ip6tables -L WHITEVPN_FWD6 -n
 
 # DNS test (blocked domain → timeout, allowed → IP)
 dig @127.0.0.1 example-blocked.com +short +time=3
@@ -325,7 +329,7 @@ wc -l /etc/unbound/blocked-domains.conf
 
 **Unbound won't start** — check `journalctl -u unbound -n 20`. Common cause: too many domains (over 50K). Trim the file: `head -50000 /etc/unbound/blocked-domains.conf > /tmp/bd.conf && mv /tmp/bd.conf /etc/unbound/blocked-domains.conf && systemctl restart unbound`.
 
-**YouTube not blocked when youtube=0** — youtube.com domains are not in Re-filter-lists. Make sure you're using block_domains.py v0.7+, which includes `FORCE_BLOCK_DOMAINS`.
+**YouTube not blocked when youtube=0** — youtube.com domains are not in Re-filter-lists. Make sure you're using block_domains.py v0.10+, which includes `FORCE_BLOCK_DOMAINS`.
 
 **Docker container not blocked** — verify the container is selected (`docker_rules.sh status`), DNAT rules are in place (`iptables -t nat -L PREROUTING -n`), and Unbound is listening on the Docker network gateway address.
 

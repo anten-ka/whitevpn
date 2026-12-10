@@ -18,7 +18,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.fsm.storage.memory import MemoryStorage
 
-VERSION = "0.9"
+VERSION = "0.10"
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
@@ -344,7 +344,7 @@ def update_whitelist_from_sources():
     updated = False
     for cat, url in WL_SOURCES.items():
         try:
-            req = urllib.request.Request(url, headers={"User-Agent": "WhiteVPN/0.6"})
+            req = urllib.request.Request(url, headers={"User-Agent": f"WhiteVPN/{VERSION}"})
             resp = urllib.request.urlopen(req, timeout=30)
             raw = resp.read().decode("utf-8")
             domains = set()
@@ -465,10 +465,19 @@ def get_docker_info():
     except Exception:
         return [], False
     try:
-        r2 = subprocess.run(
-            ["iptables", "-L", "DOCKER-USER", "-n"], capture_output=True, text=True, timeout=10
+        r_jump = subprocess.run(
+            ["iptables", "-C", "DOCKER-USER", "-j", "WHITEVPN_DOCKER"],
+            capture_output=True, text=True, timeout=10
         )
-        protected = "DROP" in r2.stdout and "blocked_ips" in r2.stdout
+        r_chain = subprocess.run(
+            ["iptables", "-L", "WHITEVPN_DOCKER", "-n"],
+            capture_output=True, text=True, timeout=10
+        )
+        protected = (
+            r_jump.returncode == 0
+            and "DROP" in r_chain.stdout
+            and "blocked_ips" in r_chain.stdout
+        )
     except Exception:
         protected = False
     return containers, protected

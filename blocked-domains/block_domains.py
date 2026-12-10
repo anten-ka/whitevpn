@@ -5,7 +5,7 @@ import subprocess
 import os
 from datetime import datetime
 
-VERSION = "0.9"
+VERSION = "0.10"
 
 # Определение директорий
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))

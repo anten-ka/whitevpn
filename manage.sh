@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="0.9"
+VERSION="0.10"
 
 if [ "$EUID" -ne 0 ]; then
   echo -e "\033[31m[!] Запустите скрипт от root: sudo blockme\033[0m"
@@ -383,7 +383,9 @@ show_status() {
     local containers; containers=$(docker ps --format '{{.Names}}' 2>/dev/null | tr '\n' ', ' | sed 's/,$//')
     if [ -n "$containers" ]; then
       local dprot="🔴"
-      iptables -L DOCKER-USER -n 2>/dev/null | grep -q blocked_ips && dprot="🟢"
+      if iptables -C DOCKER-USER -j WHITEVPN_DOCKER 2>/dev/null && iptables -S WHITEVPN_DOCKER 2>/dev/null | grep -q blocked_ips; then
+        dprot="🟢"
+      fi
       echo "  🐳 Docker: $dprot ($containers)"
     fi
   fi
@@ -462,7 +464,7 @@ show_referral
 while true; do
   echo ""
   echo -e "\033[36m╔══════════════════════════════════════════════════╗\033[0m"
-  echo -e "\033[36m║       🛡  WhiteVPN v$VERSION — Управление            ║\033[0m"
+  echo -e "\033[36m║       🛡  WhiteVPN v$VERSION — Управление           ║\033[0m"
   echo -e "\033[36m╠══════════════════════════════════════════════════╣\033[0m"
 
   local_ub=$(systemctl is-active unbound 2>/dev/null)
