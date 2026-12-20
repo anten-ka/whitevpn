@@ -1,4 +1,4 @@
-![Version](https://img.shields.io/badge/version-0.10-blue)
+![Version](https://img.shields.io/badge/version-0.11-blue)
 ![License](https://img.shields.io/badge/license-MIT-green)
 ![Platform](https://img.shields.io/badge/platform-Ubuntu%2022.04+-orange)
 
@@ -7,6 +7,11 @@
 [Русская версия](README.md)
 
 WhiteVPN blocks access to unwanted websites and IP addresses at the VPN server level. Works with **proxy-based VPNs** (VLESS/Xray via 3X-UI) and **tunnel-based VPNs** in Docker (AmneziaWG, WireGuard, etc.).
+
+> [!WARNING]
+> **WhiteVPN is a traffic RESTRICTOR ("compliant/white VPN"), NOT a mobile carrier whitelist bypass!**
+> It **blocks** outbound access on this server to RF-banned sites (Instagram, ChatGPT, Discord, X, etc.), leaving only allowed sites, YouTube, and Telegram reachable.
+> **DO NOT install** WhiteVPN on foreign VPN servers or `goKaskad K-3` cascade exit nodes — doing so will block foreign websites for all clients.
 
 ---
 
@@ -82,6 +87,8 @@ sudo bash install.sh
 The installer will automatically: install dependencies (ipset, iptables, unbound, python3), create directories and configs in `/opt/block-traffic/`, download and apply IP and domain lists, set up systemd timers for auto-updates, install the CLI menu `blockme`, detect Docker and offer to select containers for protection.
 
 If Docker is not installed, the container step is skipped.
+
+Before making any changes, `install.sh` automatically checks for existing VPN/cascade installations (`/opt/goamnezia`, `/opt/govless`, `/etc/x-ui/x-ui.db`, `/etc/kaskad`) and requires explicit `[y/N]` confirmation (default `N`, safe non-destructive exit `0`). To skip only this VPN-detection confirmation (e.g., in automation/CI), pass `sudo bash install.sh --yes` or `sudo env WHITEVPN_ASSUME_YES=1 bash install.sh` — later interactive prompts (old-version reinstall, bot setup, Xray template) still read from stdin. If WhiteVPN was installed on a foreign exit server by mistake, disable protection (option `3`) or uninstall it completely (option `10`) via `sudo blockme`.
 
 ### Installing the Telegram Bot
 

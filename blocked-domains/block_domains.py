@@ -6,7 +6,7 @@ import subprocess
 import os
 from datetime import datetime
 
-VERSION = "0.10"
+VERSION = "0.11"
 DOMAIN_RE = re.compile(r'[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?(\.[a-z0-9_]([a-z0-9_-]*[a-z0-9_])?)+')
 
 

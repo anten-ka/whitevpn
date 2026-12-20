@@ -1,5 +1,5 @@
 #!/bin/bash
-VERSION="0.10"
+VERSION="0.11"
 
 if [ "$EUID" -ne 0 ]; then
   echo -e "\033[31m[!] Запустите скрипт от root: sudo blockme\033[0m"
@@ -392,6 +392,16 @@ disable_blocking() {
 # Статус
 # ═══════════════════════════════════════════════════════
 
+print_purpose_reminder() {
+  echo ""
+  echo -e "  \033[33m⚠ WhiteVPN — ограничитель (НЕ обход белых списков операторов):\033[0m"
+  echo "    Блокирует на этом сервере запрещённые в РФ сайты"
+  echo "    (Instagram, ChatGPT, Discord, X и др.), оставляя открытыми"
+  echo "    только разрешённые сайты, YouTube и Telegram."
+  echo "    Установили на зарубежный выход по ошибке?"
+  echo "    Отключить защиту: пункт 3 меню blockme | Удалить: пункт 10 меню blockme"
+}
+
 show_status() {
   echo ""
   echo -e "\033[1m📊 Состояние сервера:\033[0m"
@@ -409,6 +419,8 @@ show_status() {
   else
     echo -e "  🔴 Защита: \033[31mВЫКЛЮЧЕНА\033[0m"
   fi
+  print_purpose_reminder
+  echo ""
 
   local ipc; ipc=$(ipset list blocked_ips -t 2>/dev/null | grep "Number of entries" | awk -F: '{print $2}' | tr -d ' ')
   [ -n "$ipc" ] && echo "  📊 IP: $ipc" || echo "  📊 ipset: не найден"
@@ -532,6 +544,8 @@ while true; do
   echo -e "\033[36m║\033[0m  10. 🗑  Деинсталлировать                         \033[36m║\033[0m"
   echo -e "\033[36m║\033[0m   0. 🚪 Выход                                    \033[36m║\033[0m"
   echo -e "\033[36m╚══════════════════════════════════════════════════╝\033[0m"
+  echo -e "  \033[33m⚠ WhiteVPN ограничивает доступ: блокирует запрещённые в РФ сайты (НЕ обход белых списков).\033[0m"
+  echo -e "    Установили на зарубежный выход? Отключить: \033[1m3\033[0m | Удалить: \033[1m10\033[0m"
   echo ""
 
   read -rp "  Выберите действие: " choice

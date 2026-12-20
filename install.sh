@@ -1,12 +1,12 @@
 #!/bin/bash
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# WhiteVPN v0.10 — Установка компонента защиты
+# WhiteVPN v0.11 — Установка компонента защиты
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
 export LANG=en_US.UTF-8
 export LC_ALL=en_US.UTF-8
 
-VERSION="0.10"
+VERSION="0.11"
 INSTALL_DIR="/opt/block-traffic"
 CONFIG_DIR="/etc/block-ips"
 BOT_CONFIG="${CONFIG_DIR}/bot_config.json"
@@ -23,16 +23,176 @@ warn() { echo -e "${YELLOW}⚠${NC} $1" | tee -a "$LOG"; }
 info() { echo -e "${BLUE}ℹ${NC} $1" | tee -a "$LOG"; }
 log()  { echo -e "${CYAN}[$(date '+%H:%M:%S')]${NC} $1" | tee -a "$LOG"; }
 
-# Определяем каталог, откуда запущен скрипт
+# Определяем каталог, откуда запущен скрипт, и был ли он передан через stdin (curl | bash)
+SCRIPT_FROM_STDIN=0
+[[ -z "${BASH_SOURCE[0]:-}" ]] && SCRIPT_FROM_STDIN=1
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-# Проверка root
+# Параметры запуска и защитное предупреждение
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-if [[ $EUID -ne 0 ]]; then
+ASSUME_YES=0
+if [[ "${WHITEVPN_ASSUME_YES:-0}" == "1" ]]; then
+    ASSUME_YES=1
+fi
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --yes|-y)
+            ASSUME_YES=1
+            shift
+            ;;
+        -h|--help)
+            cat << 'USAGE'
+Использование: sudo bash install.sh [--yes|-y] [--help|-h]
+
+Опции:
+  --yes, -y    Пропустить интерактивное подтверждение при обнаружении
+               установленных VPN-сервисов (эквивалент
+               sudo env WHITEVPN_ASSUME_YES=1 bash install.sh).
+  --help, -h   Показать эту справку и выйти.
+
+Внимание: WhiteVPN — ограничитель трафика («белый/легальный VPN»),
+а НЕ обход «белых списков» операторов связи.
+USAGE
+            exit 0
+            ;;
+        *)
+            echo "Неизвестный параметр: $1 (см. --help)" >&2
+            exit 1
+            ;;
+    esac
+done
+
+print_safety_warning() {
+    echo ""
+    echo -e "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo -e "${YELLOW}  ⛔ ВНИМАНИЕ! ПРОЧИТАЙТЕ ПЕРЕД УСТАНОВКОЙ${NC}"
+    echo -e "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo ""
+    echo -e "  ${YELLOW}WhiteVPN — это ОГРАНИЧИТЕЛЬ («белый/легальный VPN»):${NC}"
+    echo "  он БЛОКИРУЕТ на этом сервере доступ ко всем запрещённым в РФ"
+    echo "  сайтам (Instagram, ChatGPT, Discord, X и др.), оставляя"
+    echo "  открытыми только разрешённые сайты, YouTube и Telegram."
+    echo ""
+    echo -e "  ${RED}Это НЕ обход «белых списков» операторов связи!${NC}"
+    echo "  НЕ ставьте WhiteVPN на зарубежные серверы и выходы каскада"
+    echo "  goKaskad K-3 — иначе клиенты потеряют доступ к зарубежным сайтам."
+    echo ""
+    echo -e "${RED}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo ""
+}
+
+detect_existing_vpn_services() {
+    DETECTED_VPN_SERVICES=()
+    local root="${WHITEVPN_ROOT:-}"
+
+    if [[ -n "$root" ]]; then
+        if [[ "$root" != /* || ! -d "$root" ]]; then
+            printf 'Ошибка: WHITEVPN_ROOT должен быть существующим абсолютным каталогом: %s\n' "$root" >&2
+            exit 1
+        fi
+        while [[ "$root" != "/" && "$root" == */ ]]; do
+            root="${root%/}"
+        done
+        [[ "$root" == "/" ]] && root=""
+    fi
+
+    if [[ -n "$root" ]]; then
+        printf '  %bℹ%b Проверка установленных VPN-сервисов относительно WHITEVPN_ROOT=%s\n' "$BLUE" "$NC" "$root"
+    fi
+
+    local p
+    p="${root}/opt/goamnezia"
+    [[ -e "$p" || -L "$p" ]] && DETECTED_VPN_SERVICES+=("goAmnezia (/opt/goamnezia)")
+    p="${root}/opt/govless"
+    [[ -e "$p" || -L "$p" ]] && DETECTED_VPN_SERVICES+=("goVLESS (/opt/govless)")
+    p="${root}/etc/x-ui/x-ui.db"
+    [[ -e "$p" || -L "$p" ]] && DETECTED_VPN_SERVICES+=("3X-UI (/etc/x-ui/x-ui.db)")
+    p="${root}/etc/kaskad"
+    [[ -e "$p" || -L "$p" ]] && DETECTED_VPN_SERVICES+=("goKaskad K-3 (/etc/kaskad)")
+}
+
+confirm_existing_vpn_services() {
+    detect_existing_vpn_services
+    if [[ ${#DETECTED_VPN_SERVICES[@]} -eq 0 ]]; then
+        return 0
+    fi
+
+    local joined=""
+    local item
+    for item in "${DETECTED_VPN_SERVICES[@]}"; do
+        if [[ -z "$joined" ]]; then
+            joined="$item"
+        else
+            joined="${joined}, ${item}"
+        fi
+    done
+
+    echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    printf '  %b⚠ Обнаружены установленные VPN-сервисы (%s).%b\n' "$RED" "$joined" "$NC"
+    echo -e "${RED}    Если это зарубежный сервер или выход каскада goKaskad K-3,${NC}"
+    echo -e "${RED}    установка WhiteVPN ЗАБЛОКИРУЕТ зарубежные сайты у всех клиентов!${NC}"
+    echo ""
+    echo "  Обнаружено:"
+    for item in "${DETECTED_VPN_SERVICES[@]}"; do
+        printf '    • %s\n' "$item"
+    done
+    echo ""
+    echo "  Если это выход каскада или зарубежный VPN-сервер — нажмите Enter (отмена)."
+    echo -e "${YELLOW}━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━${NC}"
+    echo ""
+
+    if [[ "$ASSUME_YES" -eq 1 ]]; then
+        echo -e "  ${YELLOW}⚠${NC} Неинтерактивный режим (--yes / WHITEVPN_ASSUME_YES=1): подтверждение пропущено."
+        echo ""
+        return 0
+    fi
+
+    local reply=""
+    if [[ "$SCRIPT_FROM_STDIN" -eq 1 && ! -t 0 ]]; then
+        echo "  Нет интерактивного ввода (подтверждение по умолчанию: N)."
+        echo "  Чтобы пропустить это подтверждение: sudo bash install.sh --yes"
+        echo "  или: sudo env WHITEVPN_ASSUME_YES=1 bash install.sh"
+        reply=""
+    elif ! read -rp "  Вы уверены, что хотите продолжить установку WhiteVPN? [y/N]: " reply; then
+        echo ""
+        echo "  Нет интерактивного ввода (подтверждение по умолчанию: N)."
+        echo "  Чтобы пропустить это подтверждение: sudo bash install.sh --yes"
+        echo "  или: sudo env WHITEVPN_ASSUME_YES=1 bash install.sh"
+        reply=""
+    fi
+    echo ""
+
+    if [[ ! "$reply" =~ ^[Yy]$ ]]; then
+        echo -e "  ${YELLOW}⚠${NC} Установка отменена. Никакие пакеты, файлы и правила сервера не изменены."
+        echo ""
+        exit 0
+    fi
+}
+
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+# Проверка root и защитный барьер до любых изменений
+# ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+if [[ "${WHITEVPN_GUARD_ONLY:-0}" != "1" && $EUID -ne 0 ]]; then
     err "Запуск только от root (sudo bash install.sh)"
     exit 1
+fi
+
+if [[ "${WHITEVPN_GUARD_ONLY:-0}" != "1" && -n "${WHITEVPN_ROOT:-}" ]]; then
+    echo "Ошибка: WHITEVPN_ROOT разрешён только при WHITEVPN_GUARD_ONLY=1 (для тестов)." >&2
+    exit 1
+fi
+
+[[ -t 1 && -n "${TERM:-}" && "$TERM" != "dumb" ]] && { clear 2>/dev/null || true; }
+print_safety_warning
+confirm_existing_vpn_services
+
+if [[ "${WHITEVPN_GUARD_ONLY:-0}" == "1" ]]; then
+    echo "  [guard-only] Проверка завершена; установка не выполнялась."
+    exit 0
 fi
 
 touch "$LOG"
@@ -41,11 +201,10 @@ touch "$LOG"
 # Баннер
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
-clear
 cat << 'BANNER'
 
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  🛡  WhiteVPN v0.10 — Установка компонента защиты
+  🛡  WhiteVPN v0.11 — Установка компонента защиты
 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 
   📋 О компоненте:
